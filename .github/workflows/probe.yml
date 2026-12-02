@@ -1,0 +1,20 @@
+name: Probe external access
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 从公网直连（不带任何 Authorization 头）
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          set -x
+          curl -sS --max-time 10 -o /tmp/v.txt -w 'version_http=%{http_code}\n' "http://${HOST}:5050/version" || true
+          cat /tmp/v.txt || true
+          echo
+          curl -sS --max-time 10 -o /tmp/h.txt -w 'healthz_http=%{http_code}\n' "http://${HOST}:5050/healthz" || true
+          cat /tmp/h.txt || true
+          echo
+          curl -sS --max-time 10 -o /tmp/c.txt -w 'config_http=%{http_code}\n' "http://${HOST}:5050/config" || true
+          head -c 400 /tmp/c.txt || true
