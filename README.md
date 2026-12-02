@@ -190,6 +190,9 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
   `sudo ln -sf "$(readlink -f /etc/alternatives/ld)" /usr/bin/ld`（`dnf update binutils` 可能把它改回去）。
 - `gcc-c++` 默认不装，`g++`/`c++` 根本不存在；判 C++ 要 `sudo dnf install -y gcc-c++`。
 
+上面两条在 Fedora 43 上实测已解决：`gcc` 与 `g++`（`-std=c++17`）编译运行均返回 `verdict=Accepted`，
+`dev/smoke/curl-tests.sh` 对着线上实例 33 项全通。
+
 根治办法在内核侧：把 `/etc/alternatives` 加进 `SystemMountSet::readonly_roots`（`nsk-provider-linux/src/mount.rs`），
 所有 alternatives 管理的工具就不会再断链；这属于 NSK 仓库的改动，需要重编内核后随二进制一起升级。
 
@@ -322,9 +325,10 @@ TOKEN=xxx ./dev/smoke/curl-tests.sh https://judge.example.com   # 开了令牌�
 ```
 
 覆盖：`/healthz`、`/version`、`/config`（含能力矩阵断言）、`/run` 的 echo / stdin /
-`copy_in` / `gcc 编译运行` / 超时 / `copy_out_cached` + `fileId` 复用，以及
+`copy_in` / `gcc 编译运行` / `g++ 编译运行` / 超时 / `copy_out_cached` + `fileId` 复用，以及
 `/file` 上传→下载→删除、非法 JSON / 未知路径 / 空上传 / 未知字段四个错误码。
-`real_kernel=false`（`--backend mock`）时执行类断言自动 SKIP，只验协议。
+`real_kernel=false`（`--backend mock`）时执行类断言自动 SKIP，只验协议；
+宿主没装 `g++` 时 C++ 那条自动 SKIP 而不是 FAIL。
 
 手动打一发最小请求就够判断「通不通」：
 

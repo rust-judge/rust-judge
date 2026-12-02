@@ -167,6 +167,32 @@ cat >"$TMP/cc.json" <<'JSON'
 JSON
 run_case "POST /run gcc" "$TMP/cc.json"
 out_eq "stdout=42" 42 "$(jq -r '.files.stdout // empty' <<<"$body" | tr -d '\r\n')"
+
+section "执行：编译 C++ 程序（需要宿主装 gcc-c++ / g++）"
+cat >"$TMP/cxx.json" <<'JSON'
+{
+  "request_id": "smoke-gpp",
+  "cmd": [{
+    "args": ["/bin/sh", "-c", "g++ -O2 -std=c++17 -o a main.cpp && ./a"],
+    "copy_in": { "main.cpp": { "content": "#include <cstdio>\n#include <vector>\nint main(){std::vector<int> v{1,2,3};int s=0;for(int x:v)s+=x;printf(\"%d\\n\",s);return 0;}\n" } },
+    "copy_out": ["stdout", "stderr"],
+    "cpu_limit_ns": 10000000000,
+    "wall_time_ns": 30000000000,
+    "memory_limit_bytes": 1073741824,
+    "process_limit": 128
+  }]
+}
+JSON
+run_case "POST /run g++" "$TMP/cxx.json"
+cxx_out=$(jq -r '.files.stdout // empty' <<<"$body" | tr -d '\r\n')
+cxx_err=$(jq -r '.files.stderr // empty' <<<"$body")
+if [[ $REAL -eq 0 ]]; then
+  printf '  SKIP stdout=6（mock 后端不执行程序）\n'
+elif [[ -z "$cxx_out" && "$cxx_err" == *"not found"* ]]; then
+  printf '  SKIP stdout=6（宿主未安装 g++：dnf install -y gcc-c++）\n'
+else
+  out_eq "stdout=6" 6 "$cxx_out"
+fi
 if [[ "$code" == 200 && "$(jq -r '.verdict // empty' <<<"$body")" != Accepted ]]; then
   printf '  stderr：%s\n' "$(jq -r '.files.stderr // empty' <<<"$body" | head -c 300)"
 fi
