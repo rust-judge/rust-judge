@@ -188,6 +188,9 @@ jobs:
     needs: [full-test, build-binaries, release]
     if: startsWith(github.ref, 'refs/tags/') && vars.DEPLOY_ENABLED != 'false'
     runs-on: ubuntu-latest
+    # 慢链路下单次上传约 4 分钟；给足重试与健康检查的余量，但不让卡死的
+    # ssh 一直挂到默认的 6 小时上限。
+    timeout-minutes: 30
     env:
       DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -273,11 +276,44 @@ jobs:
             echo "$binary 不是静态链接二进制" >&2
             exit 1
           }
-          sha256sum "$binary"
+          local_sum=$(sha256sum "$binary" | awk '{print $1}')
+          echo "binary size=$(wc -c < "$binary") bytes sha256=$local_sum"
 
+          # 这条链路实测只有几 KB/s：1.4 MB 的二进制要传四分钟，中途被对端掐断
+          # （"Connection closed by ... port 22" + exit 255）不是意外而是常态。
+          # 所以三件事一起做：keepalive 挡住空闲掉线、-C 压缩减少字节数、
+          # 失败重传并按远端 sha256 校验，绝不把截断的文件装上线。
           remote_tmp="/tmp/nsk-server-${GITHUB_RUN_ID}"
-          scp -P "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            "$binary" "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_tmp}"
+          ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes
+                    -o ConnectTimeout=20
+                    -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
+
+          uploaded=0
+          for attempt in 1 2 3; do
+            echo "第 $attempt 次上传 → ${DEPLOY_USER}@${DEPLOY_HOST}:${remote_tmp}"
+            if scp -C -P "$DEPLOY_PORT" "${ssh_opts[@]}" \
+              "$binary" "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_tmp}"; then
+              remote_sum=$(ssh -p "$DEPLOY_PORT" "${ssh_opts[@]}" \
+                "${DEPLOY_USER}@${DEPLOY_HOST}" "sha256sum '$remote_tmp'" 2>/dev/null |
+                awk '{print $1}') || remote_sum=""
+              if [[ "$remote_sum" == "$local_sum" ]]; then
+                echo "上传完成并校验通过：sha256=$remote_sum"
+                uploaded=1
+                break
+              fi
+              echo "第 $attempt 次上传的远端校验不符：远端=${remote_sum:-<空>} 本地=$local_sum" >&2
+            else
+              rc=$?
+              # 变量要紧贴全角括号时一律加花括号：部分 bash（如 macOS 自带
+              # 3.2）会把「rc）」整体当成变量名，报 rc: unbound variable。
+              echo "第 ${attempt} 次上传被中断（scp 退出码 ${rc}），准备重试" >&2
+            fi
+            sleep 5
+          done
+          [[ "$uploaded" -eq 1 ]] || {
+            echo "连续三次上传都没能完成，放弃本次部署（远端进程与文件均未改动）" >&2
+            exit 1
+          }
 
           # ssh 会把 argv 用空格拼成一条命令交给远端 shell 重新分词，
           # 空参数（DEPLOY_RUN_ARGS）会直接消失、带空格的参数（sudo -n）会被拆开，
@@ -285,7 +321,9 @@ jobs:
           remote_cmd=$(printf 'bash -s %q %q %q %q %q %q' \
             "$DEPLOY_REMOTE_BINARY_PATH" "$remote_tmp" "$DEPLOY_BIND" \
             "$DEPLOY_RUN_ARGS" "$DEPLOY_SUDO" "$TAG")
-          ssh -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          # 下面这段远端脚本会跑健康检查（最多 30s），同样要 keepalive，
+          # 否则空闲的 SSH 会话可能先被中间设备回收。
+          ssh -p "$DEPLOY_PORT" "${ssh_opts[@]}" \
             "${DEPLOY_USER}@${DEPLOY_HOST}" "$remote_cmd" <<'REMOTE'
           set -euo pipefail
           remote_path=$1
@@ -441,14 +479,29 @@ jobs:
           echo "web/index.html size=$(wc -c < "$index") sha256=$local_sum"
 
           remote_tmp="/tmp/nsk-web-index-${GITHUB_RUN_ID}"
-          scp -P "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            "$index" "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_tmp}"
+          # 每个 step 是独立 shell，数组不跨 step 传递，这里重新定义一遍。
+          ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes
+                    -o ConnectTimeout=20
+                    -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
+          for attempt in 1 2 3; do
+            echo "第 $attempt 次上传 index.html（$(wc -c < "$index") bytes）"
+            if scp -C -P "$DEPLOY_PORT" "${ssh_opts[@]}" \
+              "$index" "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_tmp}"; then
+              break
+            fi
+            echo "第 $attempt 次上传被中断，准备重试" >&2
+            [[ "$attempt" -lt 3 ]] || {
+              echo "index.html 连续三次没传上去，本次部署失败" >&2
+              exit 1
+            }
+            sleep 5
+          done
 
           # 同“上传二进制”那步：ssh 会把 argv 拼成命令串让远端 shell 重新分词，
           # 用 %q 转义后才不会因为空值或空格导致位置参数错位。
           remote_cmd=$(printf 'bash -s %q %q %q %q %q' \
             "$remote_tmp" "$web_file" "$DEPLOY_SUDO" "$local_sum" "$TAG")
-          ssh -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          ssh -p "$DEPLOY_PORT" "${ssh_opts[@]}" \
             "${DEPLOY_USER}@${DEPLOY_HOST}" "$remote_cmd" <<'REMOTE'
           set -euo pipefail
           tmp_path=$1
