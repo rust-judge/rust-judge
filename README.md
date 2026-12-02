@@ -217,6 +217,18 @@ curl -fsS http://127.0.0.1:5050/healthz
 - PID / 日志在 `/tmp/nsk-server.{pid,log}`；重部署时 CI 按 `/proc/<pid>/exe` 精确找旧进程先停后起；
 - 想开机自启就只能另加 systemd unit / supervisor，这不属于当前流水线的行为。
 
+上线后先看 `GET /config` 的 `capabilities`，它决定 `/run` 能不能真的跑起来：
+
+```bash
+curl -s localhost:5050/config | jq '.capabilities'
+```
+
+- `isolation.*` 全为 `unsupported`：宿主没有 `bwrap`，或 `bwrap --unshare-all` 功能探针失败
+  （常见于禁用了 user namespace）。此时 `/run` 直接被 422 `NSK3000` 拒绝，不会裸跑代码；
+- `lifecycle.cancel=failed`：当前进程拿不到可写的 cgroup v2 子树（没做 `Delegate=` 或用非 root 跑）。
+
+这两项都是**宿主能力**，不在静态二进制里，装 `bubblewrap` / 配好 cgroup 委派后才能判题。
+
 ### 鉴权：默认关闭
 
 `--auth-token` / `NSK_AUTH_TOKEN` 是**可选**的：不配置时中间件直接放行（`/healthz` 本来就不鉴权），
