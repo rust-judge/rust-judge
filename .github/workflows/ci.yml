@@ -85,10 +85,26 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # 不用 goto-bus-stop/setup-zig：它固定在 node20（Actions 已弃用、会被强制跑在
+      # node24 并报警告），而且它内部用 @actions/tool-cache 去 GitHub 缓存里存取 zig，
+      # 缓存服务偶发 400/503 时会额外产出 "Failed to restore/save" 警告。
+      # 这里直接下官方 tar.xz 并用 index.json 里的 shasum 校验，零第三方 action。
       - name: 安装 Zig（musl 链接器驱动）
-        uses: goto-bus-stop/setup-zig@v2.2.0
-        with:
-          version: 0.17.0
+        env:
+          ZIG_VERSION: 0.17.0
+          # 对应 https://ziglang.org/download/index.json 中 x86_64-linux 的 shasum。
+          ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+        run: |
+          set -euo pipefail
+          tarball="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -fsSL --retry 5 --retry-connrefused \
+            -o "/tmp/${tarball}" "https://ziglang.org/download/${ZIG_VERSION}/${tarball}"
+          # 校验和写死在上面，下载被劫持/截断时在这里就失败，不会带进构建。
+          echo "${ZIG_SHA256}  /tmp/${tarball}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "/tmp/${tarball}" -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
 
       - name: 缓存构建产物
         uses: Swatinem/rust-cache@v2
@@ -100,8 +116,10 @@ jobs:
         working-directory: rust-judge
         run: ./dev/single-binary/build.sh ${{ matrix.arch }}
 
+      # v4 跑在 node20（已被 Actions 弃用并强制升级到 node24，会出警告）；
+      # v6 起官方改为 node24。这里取最新大版本 v7，参数（name/path/if-no-files-found）不变。
       - name: 上传二进制产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nsk-server-${{ matrix.arch }}
           path: rust-judge/dist/nsk-server-*-linux-musl
@@ -116,7 +134,9 @@ jobs:
       contents: write
     steps:
       - name: 下载全部二进制
-        uses: actions/download-artifact@v4
+        # 同理从 v4 升到 v8（node24）。v8 默认对 artifact 摘要不一致直接报错，
+        # 这正是我们要的：下载到坏文件时宁可失败，也不把残缺二进制发出去。
+        uses: actions/download-artifact@v8
         with:
           pattern: nsk-server-*
           path: dist
@@ -217,7 +237,7 @@ jobs:
           sparse-checkout-cone-mode: true
 
       - name: 下载 x86_64 二进制
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: nsk-server-x86_64
           path: dist
