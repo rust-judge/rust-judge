@@ -139,18 +139,20 @@ jobs:
               --generate-notes
           fi
 
-  # 打 tag 后部署到 x86_64 云服务器。
+  # 打 tag 后部署到 x86_64 云服务器：直接运行二进制，不依赖 systemd。
   #
   # 需要的 Secrets：
   #   DEPLOY_HOST          服务器地址/IP
   #   DEPLOY_USER          SSH 用户名
   #   DEPLOY_SSH_KEY       SSH 私钥（OpenSSH 格式）
   #   DEPLOY_KNOWN_HOSTS   可选，建议填 ssh-keyscan -H <host> 的输出；未填时 CI 会首次抓取
+  #   DEPLOY_AUTH_TOKEN    访问令牌，非本机监听时必填
   #
   # 需要的 Variables：
   #   DEPLOY_PORT                 SSH 端口，默认 22
-  #   DEPLOY_REMOTE_BINARY_PATH   远程二进制绝对路径，如 /opt/nsk/nsk-server
-  #   DEPLOY_SERVICE_NAME         systemd 服务名，如 nsk-server
+  #   DEPLOY_REMOTE_BINARY_PATH   远程二进制完整路径，如 /opt/rust-judge/nsk-server
+  #   DEPLOY_BIND                 服务监听地址，默认 0.0.0.0:5050
+  #   DEPLOY_RUN_ARGS             可选，附加命令行参数
   #   DEPLOY_SUDO                 sudo 前缀，默认 "sudo -n"；若以 root 登录且无 sudo，设为 "env"
   #   DEPLOY_ENABLED              设为 false 可跳过部署，默认启用
   deploy:
@@ -163,9 +165,11 @@ jobs:
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
       DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
       DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      DEPLOY_AUTH_TOKEN: ${{ secrets.DEPLOY_AUTH_TOKEN }}
       DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
       DEPLOY_REMOTE_BINARY_PATH: ${{ vars.DEPLOY_REMOTE_BINARY_PATH }}
-      DEPLOY_SERVICE_NAME: ${{ vars.DEPLOY_SERVICE_NAME }}
+      DEPLOY_BIND: ${{ vars.DEPLOY_BIND || '0.0.0.0:5050' }}
+      DEPLOY_RUN_ARGS: ${{ vars.DEPLOY_RUN_ARGS }}
       DEPLOY_SUDO: ${{ vars.DEPLOY_SUDO || 'sudo -n' }}
       TAG: ${{ github.ref_name }}
     steps:
@@ -176,11 +180,19 @@ jobs:
           : "${DEPLOY_USER:?请配置 Secret DEPLOY_USER}"
           : "${DEPLOY_SSH_KEY:?请配置 Secret DEPLOY_SSH_KEY}"
           : "${DEPLOY_REMOTE_BINARY_PATH:?请配置 Variable DEPLOY_REMOTE_BINARY_PATH}"
-          : "${DEPLOY_SERVICE_NAME:?请配置 Variable DEPLOY_SERVICE_NAME}"
+          : "${DEPLOY_BIND:?请配置 Variable DEPLOY_BIND}"
           [[ "$DEPLOY_PORT" =~ ^[0-9]+$ ]] || {
             echo "DEPLOY_PORT 必须是数字" >&2
             exit 1
           }
+          [[ "$DEPLOY_BIND" == *:* ]] || {
+            echo "DEPLOY_BIND 必须是 IP:端口 形式" >&2
+            exit 1
+          }
+          if [[ "$DEPLOY_BIND" != 127.0.0.1:* && "$DEPLOY_BIND" != localhost:* && -z "$DEPLOY_AUTH_TOKEN" ]]; then
+            echo "DEPLOY_BIND 不是本机地址时必须配置 Secret DEPLOY_AUTH_TOKEN" >&2
+            exit 1
+          fi
 
       - name: 下载 x86_64 二进制
         uses: actions/download-artifact@v4
@@ -207,7 +219,7 @@ jobs:
           }
           chmod 600 "$HOME/.ssh/known_hosts"
 
-      - name: 上传二进制并重启服务
+      - name: 上传二进制并直接启动
         run: |
           set -euo pipefail
           binary=dist/nsk-server-x86_64-linux-musl
@@ -227,28 +239,74 @@ jobs:
 
           ssh -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            bash -s "$DEPLOY_REMOTE_BINARY_PATH" "$remote_tmp" "$DEPLOY_SERVICE_NAME" "$DEPLOY_SUDO" "$TAG" <<'REMOTE'
+            bash -s "$DEPLOY_REMOTE_BINARY_PATH" "$remote_tmp" "$DEPLOY_BIND" "$DEPLOY_AUTH_TOKEN" "$DEPLOY_RUN_ARGS" "$DEPLOY_SUDO" "$TAG" <<'REMOTE'
           set -euo pipefail
           remote_path=$1
           tmp_path=$2
-          service=$3
-          sudo_prefix=$4
-          tag=$5
+          bind_addr=$3
+          auth_token=$4
+          run_args=$5
+          sudo_prefix=$6
+          tag=$7
+
+          if [[ -d "$remote_path" ]]; then
+            echo "DEPLOY_REMOTE_BINARY_PATH 指向目录：$remote_path" >&2
+            exit 1
+          fi
+          command -v curl >/dev/null 2>&1 || {
+            echo "远端缺少 curl，无法做健康检查" >&2
+            exit 1
+          }
+
+          pid_file="/tmp/$(basename "$remote_path").pid"
+          log_file="/tmp/$(basename "$remote_path").log"
 
           ${sudo_prefix} install -d -m 0755 "$(dirname "$remote_path")"
           ${sudo_prefix} install -m 0755 "$tmp_path" "${remote_path}.next"
           ${sudo_prefix} mv -f "${remote_path}.next" "$remote_path"
           rm -f "$tmp_path"
-          "$remote_path" --version
-          ${sudo_prefix} systemctl restart "$service"
+
+          if [[ -f "$pid_file" ]]; then
+            old_pid=$(cat "$pid_file" 2>/dev/null || true)
+            if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+              old_cmd=$(ps -p "$old_pid" -o args= 2>/dev/null || true)
+              if [[ "$old_cmd" == *"$remote_path"* ]]; then
+                echo "stopping old pid $old_pid"
+                kill "$old_pid" 2>/dev/null || true
+                for _ in $(seq 1 15); do
+                  kill -0 "$old_pid" 2>/dev/null || break
+                  sleep 1
+                done
+                if kill -0 "$old_pid" 2>/dev/null; then
+                  kill -9 "$old_pid" 2>/dev/null || true
+                fi
+              fi
+            fi
+          fi
+
+          read -r -a extra_args <<< "$run_args"
+          : > "$log_file"
+          if command -v setsid >/dev/null 2>&1; then
+            setsid env NSK_BIND="$bind_addr" NSK_AUTH_TOKEN="$auth_token" \
+              "$remote_path" "${extra_args[@]}" >>"$log_file" 2>&1 </dev/null &
+          else
+            nohup env NSK_BIND="$bind_addr" NSK_AUTH_TOKEN="$auth_token" \
+              "$remote_path" "${extra_args[@]}" >>"$log_file" 2>&1 </dev/null &
+          fi
+          new_pid=$!
+          printf '%s\n' "$new_pid" > "$pid_file"
+
+          health_port=${bind_addr##*:}
+          health_url="http://127.0.0.1:${health_port}/healthz"
           for _ in $(seq 1 30); do
-            if ${sudo_prefix} systemctl is-active --quiet "$service"; then
-              echo "deployed $tag; service $service is active"
+            if kill -0 "$new_pid" 2>/dev/null && curl -fsS "$health_url" >/dev/null 2>&1; then
+              echo "deployed $tag; pid=$new_pid; healthz ok"
               exit 0
             fi
+            kill -0 "$new_pid" 2>/dev/null || break
             sleep 1
           done
-          echo "service $service did not become active" >&2
-          ${sudo_prefix} systemctl --no-pager status "$service" || true
+          echo "service failed to become healthy; log:" >&2
+          cat "$log_file" >&2 || true
           exit 1
           REMOTE
