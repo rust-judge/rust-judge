@@ -49,7 +49,7 @@ pub struct PreparedRun {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// 校验并映射一次 `/run` 请求。
+/// 校验并映射一次 `/api/run` 请求。
 pub fn prepare(request: RunRequest, config: &JudgeConfig) -> Result<PreparedRun, JudgeError> {
     let mut diagnostics = Vec::new();
 

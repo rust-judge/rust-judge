@@ -69,12 +69,12 @@ impl Executor {
         &self.files
     }
 
-    /// 后端句柄（用于 `/version`、`/config`）。
+    /// 后端句柄（用于 `/api/version`、`/api/config`）。
     pub fn backend(&self) -> &Arc<dyn ExecutorBackend> {
         &self.backend
     }
 
-    /// 执行一次 `/run`。
+    /// 执行一次 `/api/run`。
     pub async fn run(&self, request: RunRequest) -> Result<RunResponse, JudgeError> {
         let prepared = mapping::prepare(request, &self.config)?;
         let mut diagnostics = prepared.diagnostics.clone();

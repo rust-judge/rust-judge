@@ -20,7 +20,7 @@ use crate::types::{CapabilityState, PlatformCapabilities, SandboxOutcome, Sandbo
 /// 装箱 future 别名，避免引入 `async_trait` / `futures`。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// provider 元信息，用于 `/version` 与 `/config`。
+/// provider 元信息，用于 `/api/version` 与 `/api/config`。
 #[derive(Debug, Clone)]
 pub struct ProviderInfo {
     /// provider 名称，例如 `linux-bwrap`、`mock`。

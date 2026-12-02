@@ -9,9 +9,10 @@ use axum::response::{IntoResponse, Response};
 
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::API_PREFIX;
 
-/// `/healthz` 不鉴权：存活探针不应依赖令牌。
-const OPEN_PATHS: &[&str] = &["/healthz"];
+/// 免鉴权的子路径（相对 [`API_PREFIX`]）：存活探针不应依赖令牌。
+const OPEN_SUBPATHS: &[&str] = &["/healthz"];
 
 /// Bearer 令牌校验。
 pub async fn require_token(
@@ -19,7 +20,7 @@ pub async fn require_token(
     request: Request,
     next: Next,
 ) -> Response {
-    if OPEN_PATHS.contains(&request.uri().path()) {
+    if is_open_path(request.uri().path()) {
         return next.run(request).await;
     }
 
@@ -40,6 +41,13 @@ pub async fn require_token(
         }
         _ => ApiError::unauthorized("missing or invalid bearer token").into_response(),
     }
+}
+
+/// 路径是否免鉴权。只认带 [`API_PREFIX`] 的完整路径，避免前缀外的
+/// 同名路径被意外放行。
+fn is_open_path(path: &str) -> bool {
+    path.strip_prefix(API_PREFIX)
+        .is_some_and(|rest| OPEN_SUBPATHS.contains(&rest))
 }
 
 /// 常数时间比较，避免通过响应耗时泄露令牌前缀。
@@ -64,5 +72,13 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"secre"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn only_the_prefixed_healthz_is_open() {
+        assert!(is_open_path("/api/healthz"));
+        assert!(!is_open_path("/healthz"), "前缀外的同名路径不能放行");
+        assert!(!is_open_path("/api/healthz/extra"));
+        assert!(!is_open_path("/api/run"));
     }
 }

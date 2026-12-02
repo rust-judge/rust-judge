@@ -800,7 +800,7 @@
       <span>请求</span><code id="sbReq">—</code>
     </span>
     <span class="sb-item right hide-sm">
-      <span>rust-judge / nsk-server · REST /run</span>
+      <span>rust-judge / nsk-server · REST /api/run</span>
     </span>
   </footer>
 </main>
@@ -1444,7 +1444,7 @@
 
   function checkConnection(showToast) {
     setConn("checking");
-    return fetchJSON("/version", { method: "GET" }, 5000).then(function (r) {
+    return fetchJSON("/api/version", { method: "GET" }, 5000).then(function (r) {
       if (!r.res.ok) throw ApiError(r.data && r.data.error);
       var info = r.data || {};
       var real = !!(info.provider && info.provider.real_kernel);
@@ -1469,7 +1469,7 @@
     if (location.protocol === "https:" && !base) {
       reason = "页面是 https，浏览器不允许直连 http 的 5050（混合内容），只能把 API 反向代理到同源路径。";
     } else if (!base) {
-      reason = "当前按同源访问（页面自身地址），需要反向代理把 /version、/run 转发到 nsk-server。";
+      reason = "当前按同源访问（页面自身地址），需要反向代理把 /api 前缀转发到 nsk-server。";
     } else {
       reason = "请确认 nsk-server 已启动并监听 5050，且服务端允许跨域（NSK_CORS_ORIGINS）。";
     }
@@ -1548,7 +1548,7 @@
     st.className = "status";
     st.textContent = "检测中…";
 
-    fetchJSON("/version", { method: "GET" }, 5000).then(function (r) {
+    fetchJSON("/api/version", { method: "GET" }, 5000).then(function (r) {
       if (!r.res.ok) throw ApiError(r.data && r.data.error);
       var info = r.data || {};
       setConn(info.provider && info.provider.real_kernel ? "ok" : "mock", info);
@@ -1602,7 +1602,7 @@
   }
 
   function postRun(payload) {
-    return fetchJSON("/run", {
+    return fetchJSON("/api/run", {
       method: "POST",
       body: JSON.stringify(payload)
     }, Math.max(20000, settings.timeMs + settings.compileMs + 15000)).then(function (r) {

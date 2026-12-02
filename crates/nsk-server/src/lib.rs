@@ -36,15 +36,22 @@ use tower_http::trace::TraceLayer;
 
 use crate::config::CorsOrigins;
 
+/// 所有 HTTP 接口的统一前缀。
+///
+/// 根路径留给反向代理后面的静态页面（见 README「前端连不上执行服务」），
+/// 接口只挂在 `/api` 下，页面路由与接口路由不会互相抢路径。
+pub const API_PREFIX: &str = "/api";
+
 /// 组装路由。
 ///
-/// 路由表与设计文档 §5.1 Phase 1 对齐。`/metrics`（Phase 2）与
+/// 路由表与设计文档 §5.1 Phase 1 对齐，全部挂在 [`API_PREFIX`] 之下
+/// （`/api/run`、`/api/file` …）。`/metrics`（Phase 2）与
 /// `/ws`、`/stream`（Phase 3）尚未挂载。
 pub fn router(state: Arc<AppState>) -> Router {
     let max_body_bytes = state.config.max_body_bytes;
     let cors = cors_layer(&state.config.cors);
 
-    let router = Router::new()
+    let api = Router::new()
         .route("/healthz", get(handlers::healthz))
         .route("/version", get(handlers::version))
         .route("/config", get(handlers::config))
@@ -56,7 +63,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/file/{file_id}",
             get(handlers::download_file).delete(handlers::delete_file),
-        )
+        );
+
+    let router = Router::new()
+        // 内层 router 用默认 fallback，`/api` 下未匹配的路径会落到外层
+        // 的 `not_found`，仍然是统一的 JSON 错误体。
+        .nest(API_PREFIX, api)
         .fallback(handlers::not_found)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),

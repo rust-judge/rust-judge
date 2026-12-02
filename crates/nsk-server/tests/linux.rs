@@ -43,7 +43,7 @@ const TOKEN: &str = "linux-integration-token";
 /// 冷启动比 HTTP 层慢得多，30s 是"再慢就是坏了"的量级。
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 单次 `/run` 的客户端读超时。取服务层保护性超时的两倍：服务层 30s 到期会
+/// 单次 `/api/run` 的客户端读超时。取服务层保护性超时的两倍：服务层 30s 到期会
 /// 返回 504，客户端在这里超时说明连 504 都没拿到——那是真的挂死了。
 const RUN_TIMEOUT: Duration = Duration::from_secs(70);
 
@@ -61,7 +61,7 @@ struct TestServer {
 }
 
 impl TestServer {
-    /// 拉起服务并等到 `/healthz` 可读。
+    /// 拉起服务并等到 `/api/healthz` 可读。
     fn start(name: &str) -> Self {
         require_linux_sandbox_host();
 
@@ -118,9 +118,13 @@ impl TestServer {
                     self.log_tail()
                 );
             }
-            if let Ok(response) =
-                try_http(self.addr, "GET", "/healthz", None, Duration::from_secs(2))
-            {
+            if let Ok(response) = try_http(
+                self.addr,
+                "GET",
+                "/api/healthz",
+                None,
+                Duration::from_secs(2),
+            ) {
                 if response.status == 200 {
                     return;
                 }
@@ -139,32 +143,32 @@ impl TestServer {
         http(self.addr, "GET", path, None, Duration::from_secs(10))
     }
 
-    /// 发一次 `/run`，返回解析后的 JSON；非 200 时带着日志一起失败。
+    /// 发一次 `/api/run`，返回解析后的 JSON；非 200 时带着日志一起失败。
     fn run(&self, payload: Value) -> Value {
         let response = try_http(
             self.addr,
             "POST",
-            "/run",
+            "/api/run",
             Some(&payload.to_string()),
             RUN_TIMEOUT,
         )
         .unwrap_or_else(|err| {
             panic!(
-                "POST /run failed after up to {RUN_TIMEOUT:?}: {err}\n{}",
+                "POST /api/run failed after up to {RUN_TIMEOUT:?}: {err}\n{}",
                 self.log_tail()
             )
         });
         assert_eq!(
             response.status,
             200,
-            "POST /run failed\n{}\n{}",
+            "POST /api/run failed\n{}\n{}",
             response.body,
             self.log_tail()
         );
         response.json()
     }
 
-    /// 发一次 `/run` 并断言内核状态。
+    /// 发一次 `/api/run` 并断言内核状态。
     fn run_expecting(&self, payload: Value, expected_status: &str) -> Value {
         let body = self.run(payload);
         assert_eq!(
@@ -505,7 +509,7 @@ fn decode_chunked(mut raw: &[u8]) -> Vec<u8> {
 fn host_reports_a_real_kernel_and_the_required_capabilities() {
     let server = TestServer::start("host");
 
-    let version = server.get("/version");
+    let version = server.get("/api/version");
     assert_eq!(version.status, 200, "{}", version.body);
     let version = version.json();
     assert_eq!(
@@ -514,7 +518,7 @@ fn host_reports_a_real_kernel_and_the_required_capabilities() {
     );
     assert_eq!(version["provider"]["platform"], "linux");
 
-    let config = server.get("/config").json();
+    let config = server.get("/api/config").json();
     let capabilities = config["capabilities"]
         .as_object()
         .unwrap_or_else(|| panic!("no capabilities in /config: {config}"));
@@ -766,7 +770,13 @@ fn sigterm_cancels_in_flight_execution_and_reaps_the_process_tree() {
     let body = payload.to_string();
     // 客户端在另一个线程里等响应：主线程要腾出来发信号。
     let client = thread::spawn(move || {
-        try_http(addr, "POST", "/run", Some(&body), Duration::from_secs(120))
+        try_http(
+            addr,
+            "POST",
+            "/api/run",
+            Some(&body),
+            Duration::from_secs(120),
+        )
     });
 
     // 等沙箱真的跑起来（否则"没有残留"是空断言）。
@@ -891,7 +901,7 @@ async fn insufficient_capabilities_return_422_without_creating_a_sandbox() {
     });
     let request = Request::builder()
         .method("POST")
-        .uri("/run")
+        .uri("/api/run")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(payload.to_string()))
         .expect("build request");

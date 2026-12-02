@@ -188,7 +188,7 @@
 ### P1-3 gRPC `Executor`
 
 - [ ] proto 定义（`Exec` / `ExecStream` / `FileAdd` / `FileGet`），与 REST 共用 DTO 映射层
-- [ ] `Exec` 与 `POST /run` 行为一致性测试（同一 fixture 双通道断言）
+- [ ] `Exec` 与 `POST /api/run` 行为一致性测试（同一 fixture 双通道断言）
 - [ ] 默认 `127.0.0.1:5051`，鉴权与 REST 共用令牌
 
 ### P1-4 `POST /judge` 编译→运行编排
@@ -216,7 +216,7 @@
 
 ## P2 · 交互与流式（Phase 3）
 
-- [ ] `/ws`：`/run` 的 WebSocket 版本，支持客户端断开时取消执行
+- [ ] `/ws`：`/api/run` 的 WebSocket 版本，支持客户端断开时取消执行
 - [ ] `/stream`：流式 stdin/stdout，需先解决「输出是有界 retained 前缀」这一内核语义差异
 - [ ] 多命令 `cmd[]` + `pipeMapping`：服务层拆成多个 sandbox 并自行连接管道
       （或推动 NSK 扩展 spec，需评估）

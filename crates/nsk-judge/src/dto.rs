@@ -1,7 +1,7 @@
 //! HTTP / gRPC 共用的 DTO。
 //!
 //! 字段名以 snake_case 为准，同时接受 go-judge 的 camelCase 别名，
-//! 这样官方示例请求可以直接打进 `/run`（契约测试依赖这一点），
+//! 这样官方示例请求可以直接打进 `/api/run`（契约测试依赖这一点），
 //! 而本项目自己的客户端仍使用显式单位的字段名（`_ns` / `_bytes`）。
 
 use std::collections::BTreeMap;

@@ -44,7 +44,7 @@ impl AppState {
     /// 服务级取消句柄（给信号处理用）。
     ///
     /// 置位后：在途执行的轮询会看到取消 → 后端映射成 `cancel(id)` →
-    /// 等内核确认终态 → 回收工作区，`/run` 以 `Cancelled` 返回。
+    /// 等内核确认终态 → 回收工作区，`/api/run` 以 `Cancelled` 返回。
     pub fn shutdown_token(&self) -> CancelToken {
         self.shutdown.clone()
     }

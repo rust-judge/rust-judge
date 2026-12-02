@@ -386,7 +386,7 @@ jobs:
             >>"$log_file" 2>&1 </dev/null &
           new_pid=$!
 
-          health_url="http://127.0.0.1:${health_port}/healthz"
+          health_url="http://127.0.0.1:${health_port}/api/healthz"
           for _ in $(seq 1 30); do
             if kill -0 "$new_pid" 2>/dev/null && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
               printf '%s\n' "$new_pid" > "$pid_file"

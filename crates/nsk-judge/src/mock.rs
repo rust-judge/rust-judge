@@ -8,7 +8,7 @@
 //!
 //! 真实内核接入后，`nsk-server` 的默认后端应切换为 `NskBackend`，
 //! 本桩仅用于测试。`ProviderInfo::real_kernel` 为 `false` 就是为了让
-//! `/version` 能诚实地暴露这一点。
+//! `/api/version` 能诚实地暴露这一点。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};

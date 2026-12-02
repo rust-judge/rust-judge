@@ -61,14 +61,14 @@ fn get(uri: &str) -> Request<Body> {
 
 #[tokio::test]
 async fn healthz_is_open_and_reports_ok() {
-    let (status, body) = send(&app(), get("/healthz")).await;
+    let (status, body) = send(&app(), get("/api/healthz")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
 }
 
 #[tokio::test]
 async fn version_reports_stub_backend_honestly() {
-    let (status, body) = send(&app(), get("/version")).await;
+    let (status, body) = send(&app(), get("/api/version")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["service"], "nsk-server");
     assert_eq!(body["provider"]["name"], "mock");
@@ -80,7 +80,7 @@ async fn version_reports_stub_backend_honestly() {
 
 #[tokio::test]
 async fn config_exposes_capabilities_and_limits() {
-    let (status, body) = send(&app(), get("/config")).await;
+    let (status, body) = send(&app(), get("/api/config")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["capabilities"][capability::ISOLATION_FILESYSTEM],
@@ -96,7 +96,7 @@ async fn run_returns_verdict_and_files() {
         &app(),
         json_request(
             "POST",
-            "/run",
+            "/api/run",
             r#"{"request_id": "req-1", "cmd": [{"args": ["/bin/echo"], "stdin": {"content": "hello"}, "copy_out": ["stdout"]}]}"#,
         ),
     )
@@ -116,7 +116,7 @@ async fn run_rejects_multi_command_with_400() {
         &app(),
         json_request(
             "POST",
-            "/run",
+            "/api/run",
             r#"{"cmd": [{"args": ["/bin/a"]}, {"args": ["/bin/b"]}]}"#,
         ),
     )
@@ -128,7 +128,7 @@ async fn run_rejects_multi_command_with_400() {
 
 #[tokio::test]
 async fn run_rejects_malformed_json_with_400() {
-    let (status, body) = send(&app(), json_request("POST", "/run", "{ not json")).await;
+    let (status, body) = send(&app(), json_request("POST", "/api/run", "{ not json")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "NSK1000");
 }
@@ -139,7 +139,7 @@ async fn run_rejects_unsafe_path_with_400() {
         &app(),
         json_request(
             "POST",
-            "/run",
+            "/api/run",
             r#"{"cmd": [{"args": ["/bin/true"], "copy_in": {"../../etc/passwd": {"content": "x"}}}]}"#,
         ),
     )
@@ -159,7 +159,7 @@ async fn run_returns_422_when_capability_missing() {
         &app,
         json_request(
             "POST",
-            "/run",
+            "/api/run",
             r#"{"cmd": [{"args": ["/bin/true"], "memory_limit_bytes": 1024}]}"#,
         ),
     )
@@ -177,7 +177,7 @@ async fn file_lifecycle_roundtrip() {
     // 上传
     let upload = Request::builder()
         .method("POST")
-        .uri("/file?name=a.out&scope=job-1")
+        .uri("/api/file?name=a.out&scope=job-1")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from("binary-bytes"))
         .expect("valid request");
@@ -187,14 +187,14 @@ async fn file_lifecycle_roundtrip() {
     assert_eq!(body["size"], 12);
 
     // 列表
-    let (status, body) = send(&app, get("/file")).await;
+    let (status, body) = send(&app, get("/api/file")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body[&file_id], "a.out");
 
     // 下载
     let response = app
         .clone()
-        .oneshot(get(&format!("/file/{file_id}")))
+        .oneshot(get(&format!("/api/file/{file_id}")))
         .await
         .expect("download");
     assert_eq!(response.status(), StatusCode::OK);
@@ -204,14 +204,14 @@ async fn file_lifecycle_roundtrip() {
     // 删除
     let delete = Request::builder()
         .method("DELETE")
-        .uri(format!("/file/{file_id}"))
+        .uri(format!("/api/file/{file_id}"))
         .body(Body::empty())
         .expect("valid request");
     let (status, _) = send(&app, delete).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     // 再取就是 404
-    let (status, body) = send(&app, get(&format!("/file/{file_id}"))).await;
+    let (status, body) = send(&app, get(&format!("/api/file/{file_id}"))).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "NSK2404");
 }
@@ -220,13 +220,13 @@ async fn file_lifecycle_roundtrip() {
 async fn file_upload_rejects_invalid_id_and_empty_body() {
     let app = app();
 
-    let (status, body) = send(&app, get("/file/not-an-id")).await;
+    let (status, body) = send(&app, get("/api/file/not-an-id")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "NSK1002");
 
     let empty = Request::builder()
         .method("POST")
-        .uri("/file")
+        .uri("/api/file")
         .body(Body::empty())
         .expect("valid request");
     let (status, body) = send(&app, empty).await;
@@ -242,12 +242,12 @@ async fn auth_token_is_enforced() {
     };
     let app = app_with(config, MockBackend::all_available());
 
-    let (status, body) = send(&app, get("/version")).await;
+    let (status, body) = send(&app, get("/api/version")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"]["code"], "NSK1401");
 
     let authorized = Request::builder()
-        .uri("/version")
+        .uri("/api/version")
         .header(header::AUTHORIZATION, "Bearer s3cret")
         .body(Body::empty())
         .expect("valid request");
@@ -255,7 +255,7 @@ async fn auth_token_is_enforced() {
     assert_eq!(status, StatusCode::OK);
 
     // 健康检查不需要令牌
-    let (status, _) = send(&app, get("/healthz")).await;
+    let (status, _) = send(&app, get("/api/healthz")).await;
     assert_eq!(status, StatusCode::OK);
 }
 
@@ -269,7 +269,7 @@ async fn body_limit_is_enforced() {
 
     let big = Request::builder()
         .method("POST")
-        .uri("/file")
+        .uri("/api/file")
         .body(Body::from(vec![b'x'; 1024]))
         .expect("valid request");
     let response = app.clone().oneshot(big).await.expect("response");
@@ -278,9 +278,16 @@ async fn body_limit_is_enforced() {
 
 #[tokio::test]
 async fn unknown_endpoint_returns_json_404() {
-    let (status, body) = send(&app(), get("/nope")).await;
+    let (status, body) = send(&app(), get("/api/nope")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "NSK1404");
+}
+
+/// 接口只挂在 `/api` 下：老的无前缀路径必须是 404，不能再悄悄可用。
+#[tokio::test]
+async fn bare_paths_without_the_api_prefix_are_gone() {
+    let (status, _) = send(&app(), get("/version")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 // ─────────────────────────── CORS ───────────────────────────
@@ -314,8 +321,11 @@ async fn cors_headers(app: &Router, request: Request<Body>) -> (StatusCode, Opti
 /// 端口不同即跨域。这条用例守的就是"前端点运行能不能拿到响应"。
 #[tokio::test]
 async fn preflight_succeeds_for_cross_origin_post() {
-    let (status, origin) =
-        cors_headers(&app(), preflight("/run", "http://118.25.142.110", "POST")).await;
+    let (status, origin) = cors_headers(
+        &app(),
+        preflight("/api/run", "http://118.25.142.110", "POST"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "预检不该被 405/401 挡掉");
     assert_eq!(origin.as_deref(), Some("*"), "默认允许任意来源");
 }
@@ -324,7 +334,7 @@ async fn preflight_succeeds_for_cross_origin_post() {
 async fn actual_response_carries_cors_header() {
     let request = Request::builder()
         .method("POST")
-        .uri("/run")
+        .uri("/api/run")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ORIGIN, "http://118.25.142.110")
         .body(Body::from(
@@ -348,8 +358,11 @@ async fn preflight_passes_before_auth() {
         ..ServerConfig::default()
     };
     let app = app_with(config, MockBackend::all_available());
-    let (status, origin) =
-        cors_headers(&app, preflight("/run", "https://judge.example.com", "POST")).await;
+    let (status, origin) = cors_headers(
+        &app,
+        preflight("/api/run", "https://judge.example.com", "POST"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(origin.is_some());
 }
@@ -363,7 +376,7 @@ async fn cors_can_be_disabled() {
     };
     let app = app_with(config, MockBackend::all_available());
     let (status, origin) =
-        cors_headers(&app, preflight("/run", "http://example.com", "POST")).await;
+        cors_headers(&app, preflight("/api/run", "http://example.com", "POST")).await;
     assert_ne!(status, StatusCode::OK, "关掉之后预检就是普通请求，会被 405");
     assert_eq!(origin, None);
 }
@@ -377,11 +390,15 @@ async fn cors_list_only_allows_listed_origin() {
     };
     let app = app_with(config, MockBackend::all_available());
 
-    let (status, origin) =
-        cors_headers(&app, preflight("/run", "https://judge.example.com", "POST")).await;
+    let (status, origin) = cors_headers(
+        &app,
+        preflight("/api/run", "https://judge.example.com", "POST"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(origin.as_deref(), Some("https://judge.example.com"));
 
-    let (_, origin) = cors_headers(&app, preflight("/run", "https://evil.example", "POST")).await;
+    let (_, origin) =
+        cors_headers(&app, preflight("/api/run", "https://evil.example", "POST")).await;
     assert_eq!(origin, None, "不在清单里的来源不能拿到放行头");
 }

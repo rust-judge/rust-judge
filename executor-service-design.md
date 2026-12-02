@@ -372,9 +372,9 @@ HTTP 语义：
 
 ### 7.1 职责
 
-- `POST /file`：接收内容，生成随机 `fileId`，返回给客户端；
-- `GET /file/:fileId`：读取内容；
-- `DELETE /file/:fileId`：删除；
+- `POST /api/file`：接收内容，生成随机 `fileId`，返回给客户端；
+- `GET /api/file/:fileId`：读取内容；
+- `DELETE /api/file/:fileId`：删除；
 - 后台定期清理超过 TTL 的条目；
 - 启动时可指定内存后端（Phase 1）或磁盘目录（Phase 2）。
 
@@ -436,12 +436,12 @@ copyOut 请求项
 
 ### 8.3 编译与运行编排
 
-go-judge 的 compile/run 是两个独立 `/run` 请求，由客户端串联。服务层可以提供一个便利端点 `POST /judge`（Phase 2+）：
+go-judge 的 compile/run 是两个独立 `/run` 请求，由客户端串联。服务层可以提供一个便利端点 `POST /api/judge`（Phase 2+）：
 
 ```
-POST /judge
-  → /run{compile}  → fileIds["binary"]
-  → /run{execute}  → verdict
+POST /api/judge
+  → /api/run{compile}  → fileIds["binary"]
+  → /api/run{execute}  → verdict
   → 清理临时 fileIds
 ```
 
@@ -502,7 +502,7 @@ POST /judge
 交付物：
 
 - `nsk-server` crate，axum HTTP server；
-- `POST /run`（单命令）、`/file` 四个端点、`/version`、`/config`、`/healthz`；
+- `POST /api/run`（单命令）、`/api/file` 四个端点、`/api/version`、`/api/config`、`/api/healthz`；
 - `nsk-judge` 中的 DTO → `SandboxSpec` 映射与状态映射；
 - `nsk-file-store` 内存后端 + TTL；
 - 与 mock provider 的集成测试；

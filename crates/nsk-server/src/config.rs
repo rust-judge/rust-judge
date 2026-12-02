@@ -71,7 +71,7 @@ impl BackendKind {
 /// - 逗号分隔清单 → 精确匹配的来源，如 `https://judge.example.com`。
 ///
 /// 默认放开任意来源是一个**有意的取舍**：这个服务默认不鉴权、端口直接对公网开放，
-/// 任何人都能 `curl` 调 `/run`，CORS 并不是它的鉴权边界。真正需要限制的是鉴权与
+/// 任何人都能 `curl` 调 `/api/run`，CORS 并不是它的鉴权边界。真正需要限制的是鉴权与
 /// 网络层；CORS 只决定"浏览器里的 JS 能不能读响应"。要收紧来源就配清单，
 /// 要收紧调用方就配 `NSK_AUTH_TOKEN`。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -86,7 +86,7 @@ pub enum CorsOrigins {
 }
 
 impl CorsOrigins {
-    /// 序列化用名称（启动日志与 `/config` 展示）。
+    /// 序列化用名称（启动日志与 `/api/config` 展示）。
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Any => "any",
@@ -446,7 +446,7 @@ mod tests {
             .expect("mock is a valid backend");
         assert_eq!(config.backend, BackendKind::Mock);
 
-        // 两个取值都能从字符串稳定往返，`/config` 上报的字符串不会被悄悄改掉。
+        // 两个取值都能从字符串稳定往返，`/api/config` 上报的字符串不会被悄悄改掉。
         for kind in [BackendKind::Nsk, BackendKind::Mock] {
             assert_eq!(
                 BackendKind::parse(kind.as_str(), "test").expect("own name parses"),

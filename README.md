@@ -13,13 +13,13 @@
 
 ## 当前状态：Phase 1 + 真实内核后端已接入
 
-默认启动的是**真实内核**（`--backend nsk`，P0-4 起成为默认值）：`/run` 会真正在
+默认启动的是**真实内核**（`--backend nsk`，P0-4 起成为默认值）：`/api/run` 会真正在
 NSK 沙箱里执行受限程序。桩后端（`MockBackend`，脚本化结果、不执行任何程序）仍然保留，
 但**必须显式选择**：
 
 ```console
 $ nsk-server                                     # 默认：真实内核，需要可用的 NSK provider
-$ curl -s localhost:5050/version | jq .provider
+$ curl -s localhost:5050/api/version | jq .provider
 { "name": "linux", "platform": "linux", "version": "0.1.0", "real_kernel": true }
 ```
 
@@ -49,7 +49,7 @@ $ nsk-server --backend mock                      # 桩后端：什么程序都�
 
 启动日志分三段：一行摘要（后端 / provider / 平台 / 兼容版本 / `real_kernel` +
 能力计数 `total / available / failed / unsupported`）、逐键能力明细、以及一条把全部
-退化键压成一行的 WARN。`/config` 里是同一份快照。
+退化键压成一行的 WARN。`/api/config` 里是同一份快照。
 
 ---
 
@@ -226,7 +226,7 @@ install -m 0755 nsk-server /opt/rust-judge/nsk-server
 nohup env NSK_BIND=0.0.0.0:5050 /opt/rust-judge/nsk-server \
   >>/tmp/nsk-server.log 2>&1 </dev/null &
 echo $! > /tmp/nsk-server.pid
-curl -fsS http://127.0.0.1:5050/healthz
+curl -fsS http://127.0.0.1:5050/api/healthz
 ```
 
 - 进程不注册为服务：**机器重启或进程崩溃后不会自动拉起**，需要重新部署或手工启动；
@@ -258,22 +258,22 @@ ssh user@server 'sudo -n install -d -m 0755 /opt/rust-judge/frontend \
 
 部署相关的 Secrets / Variables 全表见 `.github/workflows/ci.yml` 中 `deploy` job 的注释。
 
-上线后先看 `GET /config` 的 `capabilities`，它决定 `/run` 能不能真的跑起来：
+上线后先看 `GET /api/config` 的 `capabilities`，它决定 `/api/run` 能不能真的跑起来：
 
 ```bash
-curl -s localhost:5050/config | jq '.capabilities'
+curl -s localhost:5050/api/config | jq '.capabilities'
 ```
 
 - `isolation.*` 全为 `unsupported`：宿主没有 `bwrap`，或 `bwrap --unshare-all` 功能探针失败
-  （常见于禁用了 user namespace）。此时 `/run` 直接被 422 `NSK3000` 拒绝，不会裸跑代码；
+  （常见于禁用了 user namespace）。此时 `/api/run` 直接被 422 `NSK3000` 拒绝，不会裸跑代码；
 - `lifecycle.cancel=failed`：当前进程拿不到可写的 cgroup v2 子树（没做 `Delegate=` 或用非 root 跑）。
 
 这两项都是**宿主能力**，不在静态二进制里，装 `bubblewrap` / 配好 cgroup 委派后才能判题。
 
 ### 鉴权：默认关闭
 
-`--auth-token` / `NSK_AUTH_TOKEN` 是**可选**的：不配置时中间件直接放行（`/healthz` 本来就不鉴权），
-外部用户可以匿名调用 `/run`。部署流水线为了对外直接可用，**不注入**任何令牌。
+`--auth-token` / `NSK_AUTH_TOKEN` 是**可选**的：不配置时中间件直接放行（`/api/healthz` 本来就不鉴权），
+外部用户可以匿名调用 `/api/run`。部署流水线为了对外直接可用，**不注入**任何令牌。
 
 代价要说清楚：端口一旦对公网开放，任何人都能提交代码让服务器执行——沙箱隔离是唯一防线。
 生产上至少做到：只暴露 5050、前置防火墙/安全组、在反向代理层加限流与来源限制，
@@ -296,7 +296,7 @@ curl -s localhost:5050/config | jq '.capabilities'
 # 页面与 API 同源：API 路径转发到本机 5050，其余交给静态页面。
 # 前端「API 地址」留空即可（同源），不用改代码。
 judge.example.com {
-    @api path /version /config /run /file /file/*
+    @api path /api/*
     handle @api {
         reverse_proxy 127.0.0.1:5050
     }
@@ -309,17 +309,17 @@ judge.example.com {
 
 这时服务端可以把 CORS 彻底关掉（`NSK_CORS_ORIGINS=` 空串）。
 
-自检脚本里有一项专门守这个：预检 `OPTIONS /run` 必须 200 且带
+自检脚本里有一项专门守这个：预检 `OPTIONS /api/run` 必须 200 且带
 `Access-Control-Allow-Origin`。同源反代部署（浏览器不跨域）用 `ORIGIN=none` 跳过：
 
 ```bash
 ORIGIN=http://118.25.142.110 ./dev/smoke/curl-tests.sh http://118.25.142.110:5050
 ```
 
-### 跑一次 `/run`
+### 跑一次 `/api/run`
 
 ```bash
-curl -s -X POST localhost:5050/run \
+curl -s -X POST localhost:5050/api/run \
   -H 'content-type: application/json' \
   -d '{
     "request_id": "req-001",
@@ -357,10 +357,10 @@ curl -s -X POST localhost:5050/run \
 ### 文件缓存闭环
 
 ```bash
-ID=$(curl -s -X POST 'localhost:5050/file?name=a.out' --data-binary 'compiled' | jq -r .file_id)
-curl -s localhost:5050/file            # {"<id>":"a.out", ...}  id → 原始名称
-curl -s localhost:5050/file/$ID        # 原始字节
-curl -s -X DELETE localhost:5050/file/$ID -o /dev/null -w '%{http_code}\n'   # 204
+ID=$(curl -s -X POST 'localhost:5050/api/file?name=a.out' --data-binary 'compiled' | jq -r .file_id)
+curl -s localhost:5050/api/file            # {"<id>":"a.out", ...}  id → 原始名称
+curl -s localhost:5050/api/file/$ID        # 原始字节
+curl -s -X DELETE localhost:5050/api/file/$ID -o /dev/null -w '%{http_code}\n'   # 204
 ```
 
 `fileId` 可以喂给 `copy_in`，从而把「编译产物」搬到下一次执行：
@@ -388,16 +388,16 @@ cargo fmt --all --check
 TOKEN=xxx ./dev/smoke/curl-tests.sh https://judge.example.com   # 开了令牌时
 ```
 
-覆盖：`/healthz`、`/version`、`/config`（含能力矩阵断言）、`/run` 的 echo / stdin /
+覆盖：`/api/healthz`、`/api/version`、`/api/config`（含能力矩阵断言）、`/api/run` 的 echo / stdin /
 `copy_in` / `gcc 编译运行` / `g++ 编译运行` / 超时 / `copy_out_cached` + `fileId` 复用，以及
-`/file` 上传→下载→删除、浏览器跨域预检、非法 JSON / 未知路径 / 空上传 / 未知字段四个错误码。
+`/api/file` 上传→下载→删除、浏览器跨域预检、非法 JSON / 未知路径 / 空上传 / 未知字段四个错误码。
 `real_kernel=false`（`--backend mock`）时执行类断言自动 SKIP，只验协议；
 宿主没装 `g++` 时 C++ 那条自动 SKIP 而不是 FAIL。
 
 手动打一发最小请求就够判断「通不通」：
 
 ```bash
-curl -s -X POST http://<host>:5050/run -H 'content-type: application/json' -d '{
+curl -s -X POST http://<host>:5050/api/run -H 'content-type: application/json' -d '{
   "request_id":"t1",
   "cmd":[{"args":["/bin/echo","hello"],"copy_out":["stdout"],
           "cpu_limit_ns":1000000000,"wall_time_ns":5000000000,
@@ -405,7 +405,7 @@ curl -s -X POST http://<host>:5050/run -H 'content-type: application/json' -d '{
 ```
 
 期望 `verdict: "Accepted"` 且 `files.stdout == "hello\n"`；若返回 `422 NSK3000`，
-说明宿主机还缺 `bwrap` / cgroup 能力（见上面「以二进制方式常驻」一节的 `/config` 自检）。
+说明宿主机还缺 `bwrap` / cgroup 能力（见上面「以二进制方式常驻」一节的 `/api/config` 自检）。
 
 测试分布：`nsk-file-store` 8、`nsk-judge` 40、`nsk-server` 46 + HTTP 集成 18（含 5 项跨域）。真实执行另有一套只在 Linux 目标主机上跑的用例，见下节。
 其中 `backend::nsk` 的 30 项覆盖：13 个状态映射（含序列化名称 / `is_kernel_failure`
@@ -437,7 +437,7 @@ cargo test -p nsk-server --features linux-integration
 
 | 用例 | 断言的是什么 |
 | --- | --- |
-| `host_reports_a_real_kernel_and_the_required_capabilities` | `/version` 报 `real_kernel: true`，且 12 项能力全部 `available`（环境不对时这条先失败，给的是"缺什么"而不是超时） |
+| `host_reports_a_real_kernel_and_the_required_capabilities` | `/api/version` 报 `real_kernel: true`，且 12 项能力全部 `available`（环境不对时这条先失败，给的是"缺什么"而不是超时） |
 | `executes_a_real_program_and_returns_its_files` | copy_in → 执行 → copy_out 闭环、退出码、用量、**执行结束不残留工作区** |
 | `wall_clock_limit_is_enforced` | 墙钟 1s 级别的 TLE，且 `wall_time_ns` 贴着限额而不是跑满程序自己的 sleep |
 | `memory_limit_is_enforced_with_oom_evidence` | cgroup `memory.max` 触发 OOM，`memory_bytes` 贴着限额（不是靠退出码猜） |
@@ -459,19 +459,21 @@ cargo test -p nsk-server --features linux-integration
 
 ## API（Phase 1）
 
+所有接口都挂在 `/api` 前缀下（根路径留给同源反代的静态页面），下表路径已含该前缀。
+
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `POST` | `/run` | 执行一次受限程序（`cmd` 数组长度必须为 1） |
-| `POST` | `/file` | 上传文件，返回 `fileId`（`?name=`、`?scope=`） |
-| `GET` | `/file` | `fileId` → 原始名称的映射 |
-| `GET` | `/file/{fileId}` | 下载内容 |
-| `DELETE` | `/file/{fileId}` | 删除 |
-| `GET` | `/version` | 版本与 provider 信息 |
-| `GET` | `/config` | 能力快照与生效限额 |
-| `GET` | `/healthz` | 存活探针（不需要令牌） |
+| `POST` | `/api/run` | 执行一次受限程序（`cmd` 数组长度必须为 1） |
+| `POST` | `/api/file` | 上传文件，返回 `fileId`（`?name=`、`?scope=`） |
+| `GET` | `/api/file` | `fileId` → 原始名称的映射 |
+| `GET` | `/api/file/{fileId}` | 下载内容 |
+| `DELETE` | `/api/file/{fileId}` | 删除 |
+| `GET` | `/api/version` | 版本与 provider 信息 |
+| `GET` | `/api/config` | 能力快照与生效限额 |
+| `GET` | `/api/healthz` | 存活探针（不需要令牌） |
 
 请求字段同时接受 snake_case（本项目契约）与 go-judge 的 camelCase（`cpuLimit`、
-`copyIn`、`procLimit`…），官方示例请求可以直接打进 `/run`。响应里 `status` 是 NSK 原始
+`copyIn`、`procLimit`…），官方示例请求可以直接打进 `/api/run`。响应里 `status` 是 NSK 原始
 状态名，`verdict` 是 go-judge 兼容判定 —— 两者都保留，前者用于调试与证据追溯。
 
 `max_disk_bytes`（别名 `diskLimit`）是**工作区写入总量**上限：内核没有可移植的硬配额，
@@ -522,7 +524,7 @@ cargo test -p nsk-server --features linux-integration
 | --- | --- | --- | --- |
 | `--backend` | `NSK_BACKEND` | `nsk` | `nsk`（真实内核，默认）或 `mock`（脚本化结果，必须显式选）；`nsk` 不可用、或装配出内核的桩 provider 时启动失败 |
 | `-b/--bind` | `NSK_BIND` | `127.0.0.1:5050` | 监听地址 |
-| `-t/--auth-token` | `NSK_AUTH_TOKEN` | 无 | Bearer 令牌；**未配置即不鉴权**（全部接口匿名可调）；`/healthz` 始终除外 |
+| `-t/--auth-token` | `NSK_AUTH_TOKEN` | 无 | Bearer 令牌；**未配置即不鉴权**（全部接口匿名可调）；`/api/healthz` 始终除外 |
 | `--cors-origins` | `NSK_CORS_ORIGINS` | `*` | 跨域来源：`*`（任意）、空串（关闭，适合同源反代）或逗号分隔白名单 |
 | `-p/--parallelism` | `NSK_MAX_PARALLELISM` | `8` | 并发预算，超限 `429` |
 | `--workspace-base` | `NSK_WORKSPACE_BASE` | 内核默认（`<tmp>/nsk-workspaces`） | 沙箱工作区基准目录；实际工作区在 `<base>/nsk-workspaces/<id>` |
@@ -631,7 +633,7 @@ WARN  execution backend is degraded: requests requiring these capabilities are r
 `NskBackend` 编译时对齐的 NSK 版本写在 `NSK_COMPAT_VERSION`（当前 `0.1.0`，即
 `../erustcn` 工作区的 crate 版本）。内核 crate 不在运行时暴露版本，所以用
 `compat_version_matches_the_kernel_workspace` 单测直接读内核清单断言两者一致：
-内核升级而常量没跟上时测试失败，而不是悄悄漂移。`/version` 的 `provider.version`
+内核升级而常量没跟上时测试失败，而不是悄悄漂移。`/api/version` 的 `provider.version`
 上报的就是这个值。
 
 ### P0-3 在真实主机上查出的内核缺陷（已在 `../erustcn` 修复）
