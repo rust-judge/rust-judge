@@ -18,4 +18,22 @@ jobs:
           cat /tmp/h.txt || true
           echo
           curl -sS --max-time 10 -o /tmp/c.txt -w 'config_http=%{http_code}\n' "http://${HOST}:5050/config" || true
-          head -c 400 /tmp/c.txt || true
+          cat /tmp/c.txt || true
+          echo
+          cat > /tmp/run.json <<'JSON'
+          {
+            "request_id": "probe-001",
+            "cmd": [{
+              "args": ["/bin/echo", "hello"],
+              "copy_out": ["stdout", "stderr"],
+              "cpu_limit_ns": 1000000000,
+              "wall_time_ns": 5000000000,
+              "memory_limit_bytes": 268435456,
+              "process_limit": 16
+            }]
+          }
+          JSON
+          curl -sS --max-time 20 -X POST "http://${HOST}:5050/run" \
+            -H 'content-type: application/json' --data @/tmp/run.json \
+            -o /tmp/r.txt -w 'run_http=%{http_code}\n' || true
+          cat /tmp/r.txt || true
