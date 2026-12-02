@@ -241,9 +241,14 @@ jobs:
           scp -P "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "$binary" "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_tmp}"
 
+          # ssh 会把 argv 用空格拼成一条命令交给远端 shell 重新分词，
+          # 空参数（DEPLOY_RUN_ARGS）会直接消失、带空格的参数（sudo -n）会被拆开，
+          # 于是位置参数整体错位。先用 %q 转义，远端再解析回来才是原样的 6 个参数。
+          remote_cmd=$(printf 'bash -s %q %q %q %q %q %q' \
+            "$DEPLOY_REMOTE_BINARY_PATH" "$remote_tmp" "$DEPLOY_BIND" \
+            "$DEPLOY_RUN_ARGS" "$DEPLOY_SUDO" "$TAG")
           ssh -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            bash -s "$DEPLOY_REMOTE_BINARY_PATH" "$remote_tmp" "$DEPLOY_BIND" "$DEPLOY_RUN_ARGS" "$DEPLOY_SUDO" "$TAG" <<'REMOTE'
+            "${DEPLOY_USER}@${DEPLOY_HOST}" "$remote_cmd" <<'REMOTE'
           set -euo pipefail
           remote_path=$1
           tmp_path=$2
@@ -251,6 +256,20 @@ jobs:
           run_args=$4
           sudo_prefix=$5
           tag=$6
+
+          # 参数一旦错位，后面就是一堆莫名其妙的 command not found，先在这里拦住。
+          if [[ ! -x "$tmp_path" && ! -f "$tmp_path" ]]; then
+            echo "上传的临时文件不存在：$tmp_path" >&2
+            exit 1
+          fi
+          case "$sudo_prefix" in
+            "sudo -n" | sudo | env | "") ;;
+            *)
+              echo "DEPLOY_SUDO 不合法：$sudo_prefix（应为 \"sudo -n\" / sudo / env）" >&2
+              exit 1
+              ;;
+          esac
+          echo "deploy $tag -> $remote_path; bind=$bind_addr; sudo_prefix=$sudo_prefix"
 
           if [[ -d "$remote_path" ]]; then
             echo "DEPLOY_REMOTE_BINARY_PATH 指向目录：$remote_path" >&2
