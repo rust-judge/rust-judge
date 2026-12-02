@@ -138,3 +138,117 @@ jobs:
               --title "$TAG" \
               --generate-notes
           fi
+
+  # 打 tag 后部署到 x86_64 云服务器。
+  #
+  # 需要的 Secrets：
+  #   DEPLOY_HOST          服务器地址/IP
+  #   DEPLOY_USER          SSH 用户名
+  #   DEPLOY_SSH_KEY       SSH 私钥（OpenSSH 格式）
+  #   DEPLOY_KNOWN_HOSTS   可选，建议填 ssh-keyscan -H <host> 的输出；未填时 CI 会首次抓取
+  #
+  # 需要的 Variables：
+  #   DEPLOY_PORT                 SSH 端口，默认 22
+  #   DEPLOY_REMOTE_BINARY_PATH   远程二进制绝对路径，如 /opt/nsk/nsk-server
+  #   DEPLOY_SERVICE_NAME         systemd 服务名，如 nsk-server
+  #   DEPLOY_SUDO                 sudo 前缀，默认 "sudo -n"；若以 root 登录且无 sudo，设为 "env"
+  #   DEPLOY_ENABLED              设为 false 可跳过部署，默认启用
+  deploy:
+    name: 部署到云服务器 (x86_64)
+    needs: [full-test, build-binaries, release]
+    if: startsWith(github.ref, 'refs/tags/') && vars.DEPLOY_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+      DEPLOY_REMOTE_BINARY_PATH: ${{ vars.DEPLOY_REMOTE_BINARY_PATH }}
+      DEPLOY_SERVICE_NAME: ${{ vars.DEPLOY_SERVICE_NAME }}
+      DEPLOY_SUDO: ${{ vars.DEPLOY_SUDO || 'sudo -n' }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: 检查部署配置
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_HOST:?请配置 Secret DEPLOY_HOST}"
+          : "${DEPLOY_USER:?请配置 Secret DEPLOY_USER}"
+          : "${DEPLOY_SSH_KEY:?请配置 Secret DEPLOY_SSH_KEY}"
+          : "${DEPLOY_REMOTE_BINARY_PATH:?请配置 Variable DEPLOY_REMOTE_BINARY_PATH}"
+          : "${DEPLOY_SERVICE_NAME:?请配置 Variable DEPLOY_SERVICE_NAME}"
+          [[ "$DEPLOY_PORT" =~ ^[0-9]+$ ]] || {
+            echo "DEPLOY_PORT 必须是数字" >&2
+            exit 1
+          }
+
+      - name: 下载 x86_64 二进制
+        uses: actions/download-artifact@v4
+        with:
+          name: nsk-server-x86_64
+          path: dist
+
+      - name: 准备 SSH 凭据
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          if [[ -n "${DEPLOY_KNOWN_HOSTS:-}" ]]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          else
+            echo "DEPLOY_KNOWN_HOSTS 未设置，使用 ssh-keyscan 首次信任主机" >&2
+            ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" > "$HOME/.ssh/known_hosts"
+          fi
+          [[ -s "$HOME/.ssh/known_hosts" ]] || {
+            echo "无法获取 $DEPLOY_HOST 的 host key" >&2
+            exit 1
+          }
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: 上传二进制并重启服务
+        run: |
+          set -euo pipefail
+          binary=dist/nsk-server-x86_64-linux-musl
+          [[ -f "$binary" ]] || {
+            echo "未找到 $binary" >&2
+            exit 1
+          }
+          file "$binary" | grep -q 'statically linked' || {
+            echo "$binary 不是静态链接二进制" >&2
+            exit 1
+          }
+          sha256sum "$binary"
+
+          remote_tmp="/tmp/nsk-server-${GITHUB_RUN_ID}"
+          scp -P "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$binary" "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_tmp}"
+
+          ssh -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            bash -s "$DEPLOY_REMOTE_BINARY_PATH" "$remote_tmp" "$DEPLOY_SERVICE_NAME" "$DEPLOY_SUDO" "$TAG" <<'REMOTE'
+          set -euo pipefail
+          remote_path=$1
+          tmp_path=$2
+          service=$3
+          sudo_prefix=$4
+          tag=$5
+
+          ${sudo_prefix} install -d -m 0755 "$(dirname "$remote_path")"
+          ${sudo_prefix} install -m 0755 "$tmp_path" "${remote_path}.next"
+          ${sudo_prefix} mv -f "${remote_path}.next" "$remote_path"
+          rm -f "$tmp_path"
+          "$remote_path" --version
+          ${sudo_prefix} systemctl restart "$service"
+          for _ in $(seq 1 30); do
+            if ${sudo_prefix} systemctl is-active --quiet "$service"; then
+              echo "deployed $tag; service $service is active"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "service $service did not become active" >&2
+          ${sudo_prefix} systemctl --no-pager status "$service" || true
+          exit 1
+          REMOTE
