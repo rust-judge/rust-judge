@@ -1,0 +1,382 @@
+//! 服务配置：环境变量优先，命令行参数可覆盖关键项。
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use nsk_file_store::FileStoreConfig;
+use nsk_judge::verdict::VerdictMode;
+use nsk_judge::JudgeConfig;
+
+/// 配置错误。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfigError(String);
+
+impl ConfigError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// 执行后端选择。
+///
+/// 真实内核与桩后端的切换必须是**显式**的：`nsk` 缺失内核时启动失败，
+/// 绝不悄悄退回 `mock`——那会让部署方以为自己在跑沙箱。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendKind {
+    /// 桩后端：校验收发都真实，但不执行任何程序。
+    #[default]
+    Mock,
+    /// 真实 NSK 内核。
+    Nsk,
+}
+
+impl BackendKind {
+    /// 序列化用名称。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Nsk => "nsk",
+        }
+    }
+
+    fn parse(raw: &str, source: &str) -> Result<Self, ConfigError> {
+        match raw {
+            "mock" => Ok(Self::Mock),
+            "nsk" => Ok(Self::Nsk),
+            other => Err(ConfigError::new(format!(
+                "{source} must be 'mock' or 'nsk', got {other}"
+            ))),
+        }
+    }
+}
+
+/// 服务配置。
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// 执行后端。
+    pub backend: BackendKind,
+    /// 监听地址。
+    pub bind: SocketAddr,
+    /// 访问令牌；`None` 表示不鉴权（仅建议在 127.0.0.1 上使用）。
+    pub auth_token: Option<String>,
+    /// 请求体字节上限。
+    pub max_body_bytes: usize,
+    /// 并发执行预算。
+    pub max_parallelism: usize,
+    /// 单次请求输出上限（stdout + stderr）。
+    pub max_output_bytes: u64,
+    /// 单个读回文件 / 缓存文件的大小上限。
+    pub max_file_bytes: u64,
+    /// 文件缓存总字节上限。
+    pub file_store_bytes: u64,
+    /// 文件缓存 TTL。
+    pub file_ttl: Duration,
+    /// 后台清扫间隔。
+    pub sweep_interval: Duration,
+    /// 服务层保护性超时。
+    pub request_timeout: Duration,
+    /// 是否允许请求摘除不支持的能力要求。
+    pub allow_relax_unsupported: bool,
+    /// verdict 输出口径。
+    pub verdict_mode: VerdictMode,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            backend: BackendKind::default(),
+            bind: "127.0.0.1:5050".parse().expect("static addr"),
+            auth_token: None,
+            max_body_bytes: 32 * 1024 * 1024,
+            max_parallelism: 8,
+            max_output_bytes: 8 * 1024 * 1024,
+            max_file_bytes: 64 * 1024 * 1024,
+            file_store_bytes: 512 * 1024 * 1024,
+            file_ttl: Duration::from_secs(30 * 60),
+            sweep_interval: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(30),
+            allow_relax_unsupported: false,
+            verdict_mode: VerdictMode::Extended,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// 从环境变量读取配置。
+    ///
+    /// 支持的变量见 README「配置」一节；未知变量忽略，非法值直接报错
+    /// （配置错误不应该在运行时才暴露）。
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+
+        if let Ok(value) = std::env::var("NSK_BACKEND") {
+            config.backend = BackendKind::parse(&value, "NSK_BACKEND")?;
+        }
+        if let Ok(value) = std::env::var("NSK_BIND") {
+            config.bind = value.parse().map_err(|_| {
+                ConfigError::new(format!("NSK_BIND is not a valid socket address: {value}"))
+            })?;
+        }
+        if let Ok(value) = std::env::var("NSK_AUTH_TOKEN") {
+            if !value.is_empty() {
+                config.auth_token = Some(value);
+            }
+        }
+        if let Ok(value) = std::env::var("NSK_MAX_BODY_BYTES") {
+            config.max_body_bytes = parse_usize("NSK_MAX_BODY_BYTES", &value)?;
+        }
+        if let Ok(value) = std::env::var("NSK_MAX_PARALLELISM") {
+            config.max_parallelism = parse_usize("NSK_MAX_PARALLELISM", &value)?;
+        }
+        if let Ok(value) = std::env::var("NSK_MAX_OUTPUT_BYTES") {
+            config.max_output_bytes = parse_u64("NSK_MAX_OUTPUT_BYTES", &value)?;
+        }
+        if let Ok(value) = std::env::var("NSK_MAX_FILE_BYTES") {
+            config.max_file_bytes = parse_u64("NSK_MAX_FILE_BYTES", &value)?;
+        }
+        if let Ok(value) = std::env::var("NSK_FILE_STORE_BYTES") {
+            config.file_store_bytes = parse_u64("NSK_FILE_STORE_BYTES", &value)?;
+        }
+        if let Ok(value) = std::env::var("NSK_FILE_TTL_SECS") {
+            config.file_ttl = Duration::from_secs(parse_u64("NSK_FILE_TTL_SECS", &value)?);
+        }
+        if let Ok(value) = std::env::var("NSK_REQUEST_TIMEOUT_SECS") {
+            config.request_timeout =
+                Duration::from_secs(parse_u64("NSK_REQUEST_TIMEOUT_SECS", &value)?);
+        }
+        if let Ok(value) = std::env::var("NSK_ALLOW_RELAX_UNSUPPORTED") {
+            config.allow_relax_unsupported = parse_bool("NSK_ALLOW_RELAX_UNSUPPORTED", &value)?;
+        }
+        if let Ok(value) = std::env::var("NSK_VERDICT_MODE") {
+            config.verdict_mode = match value.as_str() {
+                "extended" => VerdictMode::Extended,
+                "go-judge" | "gojudge" | "compat" => VerdictMode::GoJudgeCompat,
+                other => {
+                    return Err(ConfigError::new(format!(
+                        "NSK_VERDICT_MODE must be 'extended' or 'go-judge', got {other}"
+                    )))
+                }
+            };
+        }
+
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 应用命令行参数。未知参数直接报错，避免“看起来生效其实没生效”。
+    pub fn apply_args(&mut self, args: &[String]) -> Result<(), ConfigError> {
+        let mut index = 0;
+        while index < args.len() {
+            let arg = args[index].as_str();
+            match arg {
+                "--backend" => {
+                    let value = next_value(args, &mut index, arg)?;
+                    self.backend = BackendKind::parse(value, "--backend")?;
+                }
+                "--bind" | "-b" => {
+                    let value = next_value(args, &mut index, arg)?;
+                    self.bind = value.parse().map_err(|_| {
+                        ConfigError::new(format!("--bind expects a socket address, got {value}"))
+                    })?;
+                }
+                "--auth-token" | "-t" => {
+                    let value = next_value(args, &mut index, arg)?;
+                    self.auth_token = Some(value.to_string());
+                }
+                "--parallelism" | "-p" => {
+                    let value = next_value(args, &mut index, arg)?;
+                    self.max_parallelism = parse_usize("--parallelism", value)?;
+                }
+                "--allow-relax-unsupported" => {
+                    self.allow_relax_unsupported = true;
+                }
+                "--verdict-mode" => {
+                    let value = next_value(args, &mut index, arg)?;
+                    self.verdict_mode = match value {
+                        "extended" => VerdictMode::Extended,
+                        "go-judge" => VerdictMode::GoJudgeCompat,
+                        other => {
+                            return Err(ConfigError::new(format!(
+                                "--verdict-mode must be 'extended' or 'go-judge', got {other}"
+                            )))
+                        }
+                    };
+                }
+                other => {
+                    return Err(ConfigError::new(format!(
+                        "unknown argument {other}; see --help"
+                    )))
+                }
+            }
+            index += 1;
+        }
+
+        self.validate()
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_parallelism == 0 {
+            return Err(ConfigError::new("max_parallelism must be greater than 0"));
+        }
+        if self.max_body_bytes == 0 {
+            return Err(ConfigError::new("max_body_bytes must be greater than 0"));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(ConfigError::new("request_timeout must be greater than 0"));
+        }
+        if self.file_ttl.is_zero() {
+            return Err(ConfigError::new("file_ttl must be greater than 0"));
+        }
+        Ok(())
+    }
+
+    /// 转换为编排层配置。
+    pub fn judge_config(&self) -> JudgeConfig {
+        JudgeConfig {
+            max_parallelism: self.max_parallelism,
+            max_output_bytes: self.max_output_bytes,
+            max_file_bytes: self.max_file_bytes,
+            request_timeout: self.request_timeout,
+            max_copy_out_files: 16,
+            verdict_mode: self.verdict_mode,
+            allow_relax_unsupported: self.allow_relax_unsupported,
+        }
+    }
+
+    /// 转换为文件缓存配置。
+    pub fn file_store_config(&self) -> FileStoreConfig {
+        FileStoreConfig {
+            max_file_bytes: self.max_file_bytes,
+            max_total_bytes: self.file_store_bytes,
+            max_entries: 4096,
+            ttl: self.file_ttl,
+        }
+    }
+
+    /// 人类可读的帮助信息。
+    pub fn help() -> &'static str {
+        "\
+nsk-server - NSK 执行服务
+
+USAGE:
+    nsk-server [OPTIONS]
+
+OPTIONS:
+        --backend <KIND>             执行后端：mock（默认）或 nsk
+    -b, --bind <ADDR>             监听地址，默认 127.0.0.1:5050
+    -t, --auth-token <TOKEN>      Bearer 令牌鉴权
+    -p, --parallelism <N>         并发执行预算，默认 8
+        --allow-relax-unsupported 允许请求摘除本平台不支持的能力要求
+        --verdict-mode <MODE>     extended（默认）或 go-judge
+    -h, --help                    显示帮助
+    -V, --version                 显示版本
+
+环境变量：
+    NSK_BACKEND, NSK_BIND, NSK_AUTH_TOKEN, NSK_MAX_BODY_BYTES, NSK_MAX_PARALLELISM,
+    NSK_MAX_OUTPUT_BYTES, NSK_MAX_FILE_BYTES, NSK_FILE_STORE_BYTES,
+    NSK_FILE_TTL_SECS, NSK_REQUEST_TIMEOUT_SECS, NSK_ALLOW_RELAX_UNSUPPORTED,
+    NSK_VERDICT_MODE, RUST_LOG
+"
+    }
+}
+
+fn next_value<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<&'a str, ConfigError> {
+    *index += 1;
+    args.get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| ConfigError::new(format!("{flag} requires a value")))
+}
+
+fn parse_usize(name: &str, value: &str) -> Result<usize, ConfigError> {
+    value.parse().map_err(|_| {
+        ConfigError::new(format!(
+            "{name} must be a non-negative integer, got {value}"
+        ))
+    })
+}
+
+fn parse_u64(name: &str, value: &str) -> Result<u64, ConfigError> {
+    value.parse().map_err(|_| {
+        ConfigError::new(format!(
+            "{name} must be a non-negative integer, got {value}"
+        ))
+    })
+}
+
+fn parse_bool(name: &str, value: &str) -> Result<bool, ConfigError> {
+    match value {
+        "1" | "true" | "TRUE" | "yes" => Ok(true),
+        "0" | "false" | "FALSE" | "no" => Ok(false),
+        other => Err(ConfigError::new(format!(
+            "{name} must be true/false, got {other}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sane() {
+        let config = ServerConfig::default();
+        assert_eq!(config.backend, BackendKind::Mock);
+        assert_eq!(config.max_parallelism, 8);
+        assert!(config.auth_token.is_none());
+        assert!(!config.allow_relax_unsupported);
+        assert_eq!(config.verdict_mode, VerdictMode::Extended);
+    }
+
+    #[test]
+    fn selects_backend_explicitly() {
+        let mut config = ServerConfig::default();
+        config
+            .apply_args(&["--backend".to_string(), "nsk".to_string()])
+            .expect("nsk is a valid backend");
+        assert_eq!(config.backend, BackendKind::Nsk);
+
+        // 绝不接受"猜一个"：未知取值直接报错，避免以为切换生效了其实没有。
+        let err = config
+            .apply_args(&["--backend".to_string(), "auto".to_string()])
+            .unwrap_err();
+        assert!(err.to_string().contains("must be 'mock' or 'nsk'"));
+    }
+
+    #[test]
+    fn parses_cli_overrides() {
+        let mut config = ServerConfig::default();
+        let args = [
+            "--bind".to_string(),
+            "0.0.0.0:6000".to_string(),
+            "--parallelism".to_string(),
+            "2".to_string(),
+            "--auth-token".to_string(),
+            "secret".to_string(),
+        ];
+        config.apply_args(&args).expect("should parse");
+        assert_eq!(config.bind.port(), 6000);
+        assert_eq!(config.max_parallelism, 2);
+        assert_eq!(config.auth_token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn rejects_unknown_argument() {
+        let mut config = ServerConfig::default();
+        let err = config.apply_args(&["--nope".to_string()]).unwrap_err();
+        assert!(err.to_string().contains("unknown argument"));
+    }
+
+    #[test]
+    fn rejects_zero_parallelism() {
+        let mut config = ServerConfig::default();
+        let err = config
+            .apply_args(&["--parallelism".to_string(), "0".to_string()])
+            .unwrap_err();
+        assert!(err.to_string().contains("max_parallelism"));
+    }
+}

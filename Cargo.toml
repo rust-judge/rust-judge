@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nsk-file-store",
+    "crates/nsk-judge",
+    "crates/nsk-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+nsk-file-store = { path = "crates/nsk-file-store" }
+nsk-judge = { path = "crates/nsk-judge" }
+
+# NSK 内核（独立仓库，默认与本项目同级检出：../erustcn）。
+# 服务层只调用它的公共 API，不修改内核；见 README「接入真实内核」。
+nsk-core = { path = "../erustcn/crates/nsk-core" }
+nsk-runtime = { path = "../erustcn/crates/nsk-runtime" }
+nsk-provider = { path = "../erustcn/crates/nsk-provider" }
+nsk-workspace = { path = "../erustcn/crates/nsk-workspace" }
+
+axum = "0.8"
+getrandom = "0.3"
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["limit", "trace", "timeout"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+# 集成测试会跑满并发，debug 下保持可接受的编译/运行速度
+opt-level = 0

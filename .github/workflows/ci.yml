@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  full-test:
+    name: 全量测试 (fmt + clippy + test)
+    runs-on: ubuntu-latest
+    steps:
+      # rust-judge 的 Cargo.toml 通过 ../erustcn 引用 NSK 内核，
+      # 因此需要把两个仓库检出到同一个父目录下。
+      - name: 检出 rust-judge
+        uses: actions/checkout@v7
+        with:
+          path: rust-judge
+
+      - name: 检出 NSK 内核（同级依赖）
+        uses: actions/checkout@v7
+        with:
+          repository: smile-yan/nsk
+          ref: main
+          path: erustcn
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-judge -> target
+
+      - name: 格式检查
+        working-directory: rust-judge
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        working-directory: rust-judge
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 全量测试
+        working-directory: rust-judge
+        run: cargo test --workspace

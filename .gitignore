@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+*.log
+
+# 本地运行产物
+.env
+.env.local
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# 本地协作工具状态（不进仓库）
+.workbuddy/

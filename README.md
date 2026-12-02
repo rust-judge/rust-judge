@@ -1,0 +1,346 @@
+# rust-judge
+
+在 [NSK](#术语) 内核之上、参照 go-judge 协议形状构建的**代码执行服务**，为在线判题（OJ）、
+在线运行、受限任务执行提供 REST 执行能力。
+
+> **一句话**：借鉴 go-judge 的「壳」，保留 NSK 的「核」。
+> 服务层负责协议、文件、编排与鉴权；NSK 负责隔离、限额、进程监管与状态判定。
+
+设计稿：[`executor-service-design.md`](./executor-service-design.md)（本项目唯一的需求来源）。
+任务清单：[`to-do.md`](./to-do.md)。
+
+---
+
+## 当前状态：Phase 1 + 真实内核后端已接入
+
+默认启动的仍是桩后端（`MockBackend`）：协议、校验、能力预检、编排、文件缓存全部真实，
+但 **不执行任何程序**。真实内核后端已经实现（`crates/nsk-server/src/backend/nsk.rs`），
+用 `--backend nsk` / `NSK_BACKEND=nsk` 显式启用：
+
+```console
+$ nsk-server --backend nsk                       # 需要可用的 NSK provider
+$ curl -s localhost:5050/version | jq .provider
+{ "name": "linux", "platform": "linux", "version": "0.1.0", "real_kernel": true }
+```
+
+后端不会自己"看起来能用"：内核缺失/provider 不可用时**启动失败**，而不是退回桩后端。
+`real_kernel: false` 是刻意的诚实上报 —— 部署方不该误以为自己在跑沙箱。
+
+| 能力 | 状态 |
+| --- | --- |
+| REST 路由、鉴权、请求体限额 | ✅ 可用 |
+| DTO 校验、路径安全、能力预检（fail-closed） | ✅ 可用 |
+| 状态 → verdict 映射（含内核失败强制错误化） | ✅ 可用 |
+| 文件缓存（`fileId` / TTL / 容量上限 / 作用域清理） | ✅ 可用（内存后端） |
+| 并发预算（超限 `429`）、服务层超时（`504`） | ✅ 可用 |
+| 真实进程执行与隔离（`--backend nsk`） | ✅ 代码就绪；Linux 生产主机待 P0-3 集成验证 |
+| `/metrics`、gRPC、`/ws`、`/stream` | ⬜ Phase 2 / 3 |
+
+启动日志会逐键打印平台能力（`available` / `unsupported` / `failed`），`/config` 里是同一份快照。
+
+---
+
+## 架构
+
+```mermaid
+flowchart TB
+    Client["OJ / API client"] --> HTTP["REST · axum<br/>nsk-server"]
+    HTTP --> FS["文件缓存<br/>fileId · TTL · 容量"]
+    HTTP --> EX["编排<br/>校验 · 预算 · 超时"]
+    EX --> MAP["映射<br/>DTO → SandboxSpec<br/>状态 → verdict"]
+    EX --> BE["ExecutorBackend"]
+    BE --> MOCK["MockBackend<br/>（默认，不执行）"]
+    BE --> NSK["NskBackend<br/>create → start → wait"]
+    NSK --> RT["nsk-runtime<br/>SandboxManager"]
+    RT --> PROV["Linux / macOS / Windows Provider"]
+```
+
+### crate 边界
+
+| crate | 职责 | 不允许做的事 |
+| --- | --- | --- |
+| `nsk-server` | axum 路由、中间件、配置、启动 | 不含业务映射逻辑 |
+| `nsk-judge` | DTO ↔ `SandboxSpec` 映射、verdict 映射、编排 | 不做隔离与限额 |
+| `nsk-file-store` | `fileId` 生成、TTL、容量、内存后端 | 不进入 workspace 或内核 |
+
+依赖方向（单向，无环）：
+
+```
+nsk-server → nsk-judge → nsk-file-store
+     ↓
+nsk-server::backend::{MockBackend, NskBackend}
+     ↓
+nsk-runtime → nsk-provider → nsk-core
+```
+
+### 真空地带：为什么有一个 `ExecutorBackend` trait
+
+协议与编排层**不直接**依赖 `nsk-runtime`，只依赖一个三方法的 trait；内核调用收敛在
+`nsk-server::backend::nsk` 一个文件里。原因是工程性的：
+
+1. 没有 NSK 检出时，协议层与编排层仍能编译、仍能被完整测试（`MockBackend`）；
+2. 内核 API 演进时只改一个实现文件，不动协议契约；
+3. 把「服务层不得绕过能力匹配与 fail-closed」这条约束落在类型上——后端必须先报能力，再执行。
+
+`nsk-judge::types` 里的 `SandboxStatus` / `ResourceLimits` / `OutputPolicy` 是 `nsk-core`
+对应类型的**镜像**，不是替代品。接入时做一次 1:1 映射，语义差异（尤其「退出码不是判据」）
+在适配层里一次说清，而不是散落在各 handler 中。
+
+---
+
+## 目录结构
+
+```
+rust-judge/
+├── Cargo.toml                       # workspace（resolver 2，共享依赖版本）
+├── rust-toolchain.toml              # stable + rustfmt + clippy
+├── executor-service-design.md       # 设计稿
+├── README.md
+├── to-do.md
+└── crates/
+    ├── nsk-file-store/
+    │   └── src/{lib,id,store}.rs    # fileId 生成 / 内存缓存 / TTL 清扫
+    ├── nsk-judge/
+    │   └── src/
+    │       ├── dto.rs               # 请求与响应结构（兼容 camelCase 别名）
+    │       ├── types.rs             # 内核语义镜像类型 + 能力快照
+    │       ├── mapping.rs           # DTO → SandboxSpec，结果 → 响应
+    │       ├── verdict.rs           # 状态 → OJ verdict（含兼容折叠）
+    │       ├── validate.rs          # 路径安全（两道校验）
+    │       ├── backend.rs           # ExecutorBackend trait / CancelToken
+    │       ├── executor.rs          # 编排：校验 → 预检 → 预算 → 执行 → 读回
+    │       ├── mock.rs              # 桩后端（不执行真实程序）
+    │       └── util.rs              # base64（非 UTF-8 文件回传）
+    └── nsk-server/
+        └── src/
+            ├── backend/mod.rs       # 后端实现入口
+            ├── backend/nsk.rs       # 真实内核后端（create→start→wait→cleanup）
+            └── {main,lib,config,auth,handlers,error,state}.rs
+```
+
+---
+
+## 快速开始
+
+需要 Rust `1.85+`（NSK crate 用 edition 2024；本地实测为 `1.96`）。
+
+真实内核后端依赖 NSK 仓库，默认按同级目录检出（`../erustcn`）：
+
+```bash
+git clone <nsk-repo> ../erustcn      # 与 rust-judge 同级
+cargo build --release
+./target/release/nsk-server --bind 127.0.0.1:5050                   # 桩后端
+./target/release/nsk-server --bind 127.0.0.1:5050 --backend nsk     # 真实内核
+```
+
+`NSK_BACKEND=nsk` 与 `--backend nsk` 等价；内核不可用时启动直接失败，不降级。
+
+### 跑一次 `/run`
+
+```bash
+curl -s -X POST localhost:5050/run \
+  -H 'content-type: application/json' \
+  -d '{
+    "request_id": "req-001",
+    "cmd": [{
+      "args": ["/bin/echo", "hello"],
+      "stdin": { "content": "3\n" },
+      "copy_out": ["stdout", "stderr"],
+      "copy_out_cached": ["out.bin"],
+      "cpu_limit_ns": 1000000000,
+      "wall_time_ns": 5000000000,
+      "memory_limit_bytes": 268435456,
+      "process_limit": 16
+    }]
+  }' | jq
+```
+
+```json
+{
+  "request_id": "req-001",
+  "status": "success",
+  "verdict": "Accepted",
+  "exit_status": 0,
+  "time_ns": 1000000,
+  "memory_bytes": 1048576,
+  "wall_time_ns": 1200000,
+  "files": { "out.bin": "mock:out.bin\n", "stderr": "", "stdout": "3\n" },
+  "file_ids": { "out.bin": "KT026KJGF7C3K1RQ" },
+  "diagnostics": []
+}
+```
+
+> `files.out.bin` 的内容来自桩后端，真实执行时这里才是程序产物。
+
+### 文件缓存闭环
+
+```bash
+ID=$(curl -s -X POST 'localhost:5050/file?name=a.out' --data-binary 'compiled' | jq -r .file_id)
+curl -s localhost:5050/file            # {"<id>":"a.out", ...}  id → 原始名称
+curl -s localhost:5050/file/$ID        # 原始字节
+curl -s -X DELETE localhost:5050/file/$ID -o /dev/null -w '%{http_code}\n'   # 204
+```
+
+`fileId` 可以喂给 `copy_in`，从而把「编译产物」搬到下一次执行：
+
+```json
+{ "cmd": [{ "args": ["/judge/a"], "copy_in": { "a": { "file_id": "KT026KJGF7C3K1RQ" } } }] }
+```
+
+### 测试
+
+```bash
+cargo test --workspace     # 81 个单元/集成测试 + 1 个 doctest
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+测试分布：`nsk-file-store` 8、`nsk-judge` 32、`nsk-server` 28 + HTTP 集成 13。
+其中 `backend::nsk` 的 21 项覆盖：13 个状态映射、能力逐键映射、限额与工作区映射、
+工作区路径与内核一致、fail-closed 拒绝，以及 create→copyIn→start→wait→copyOut→cleanup
+全链路（成功 / 失败 / 取消三条路径都会断言**不残留工作区**）。
+
+---
+
+## API（Phase 1）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/run` | 执行一次受限程序（`cmd` 数组长度必须为 1） |
+| `POST` | `/file` | 上传文件，返回 `fileId`（`?name=`、`?scope=`） |
+| `GET` | `/file` | `fileId` → 原始名称的映射 |
+| `GET` | `/file/{fileId}` | 下载内容 |
+| `DELETE` | `/file/{fileId}` | 删除 |
+| `GET` | `/version` | 版本与 provider 信息 |
+| `GET` | `/config` | 能力快照与生效限额 |
+| `GET` | `/healthz` | 存活探针（不需要令牌） |
+
+请求字段同时接受 snake_case（本项目契约）与 go-judge 的 camelCase（`cpuLimit`、
+`copyIn`、`procLimit`…），官方示例请求可以直接打进 `/run`。响应里 `status` 是 NSK 原始
+状态名，`verdict` 是 go-judge 兼容判定 —— 两者都保留，前者用于调试与证据追溯。
+
+### 错误响应
+
+```json
+{ "error": { "code": "NSK3000", "message": "...", "diagnostics": [...] } }
+```
+
+| code | HTTP | 含义 |
+| --- | --- | --- |
+| `NSK1000` | 400 | 请求结构非法 / 字段越界 / `cmd` 长度不为 1 |
+| `NSK1001` | 400 | 路径不安全（绝对路径、`..`、反斜杠、控制字符） |
+| `NSK1002` | 400 | `copy_in` 引用的 `fileId` 非法或不存在 |
+| `NSK1401` | 401 | 缺少或错误的 Bearer 令牌 |
+| `NSK1404` | 404 | 无此端点 |
+| `NSK2001` | 413 | 文件超过单文件上限 |
+| `NSK2002` / `NSK2003` | 507 | 缓存容量 / 条目数耗尽 |
+| `NSK2404` | 404 | 缓存 `fileId` 不存在（含已过期） |
+| `NSK3000` | 422 | 平台能力不足，fail-closed 拒绝（**不会启动任何进程**） |
+| `NSK4000` | 429 | 并发预算耗尽 |
+| `NSK5000` | 504 | 服务层保护性超时（区别于沙箱自身 TLE） |
+| `NSK5001` / `NSK5002` | 500 | 后端 / 内部错误 |
+
+响应 `diagnostics` 里还会出现：`NSK3001`（能力被显式降级）、`NSK3100`（verdict 在兼容
+模式下被折叠）、`NSK1200`（输出上限被服务端钳制）、`NSK1300`（文件非 UTF-8，已 base64）、
+`NSK1003`（声明的 `copy_out` 文件没产出 → `File Error`）。
+
+真实内核后端另外会产出：`NSK1211`（限额超出内核边界被钳制）、`NSK1212`（进程被信号终止）、
+`NSK1213`（取消后跳过 `copy_out`）、`NSK1301`（`copy_out` 文件读不到，不伪造内容）、
+`NSK1500`（沙箱资源回收失败）；内核自己的诊断（`NSK4xxx` OOM / `NSK7xxx` 清理等）
+原样透传，`detail` 里带 `source: "nsk"` 与严重级别。
+
+---
+
+## 配置
+
+命令行优先于环境变量，环境变量优先于默认值。
+
+| 参数 | 环境变量 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `--backend` | `NSK_BACKEND` | `mock` | `mock`（脚本化结果）或 `nsk`（真实内核）；`nsk` 不可用时启动失败 |
+| `-b/--bind` | `NSK_BIND` | `127.0.0.1:5050` | 监听地址 |
+| `-t/--auth-token` | `NSK_AUTH_TOKEN` | 无 | Bearer 令牌；`/healthz` 除外 |
+| `-p/--parallelism` | `NSK_MAX_PARALLELISM` | `8` | 并发预算，超限 `429` |
+| | `NSK_MAX_BODY_BYTES` | `32 MiB` | 请求体上限 |
+| | `NSK_MAX_OUTPUT_BYTES` | `8 MiB` | 单请求输出上限（超出被钳制并记录诊断） |
+| | `NSK_MAX_FILE_BYTES` | `64 MiB` | 单文件上限 |
+| | `NSK_FILE_STORE_BYTES` | `512 MiB` | 缓存总量上限 |
+| | `NSK_FILE_TTL_SECS` | `1800` | 缓存 TTL |
+| | `NSK_REQUEST_TIMEOUT_SECS` | `30` | 服务层保护性超时 |
+| `--allow-relax-unsupported` | `NSK_ALLOW_RELAX_UNSUPPORTED` | `false` | 允许请求摘除不支持的能力（每次降级都写诊断） |
+| `--verdict-mode` | `NSK_VERDICT_MODE` | `extended` | `extended` 或 `go-judge`（后者折叠 NSK 独有状态） |
+| | `RUST_LOG` | `info,tower_http=warn` | 日志级别 |
+
+监听非 loopback 地址却没配令牌时，启动日志会告警 —— 那等于把执行能力开放给任何能连上端口的人。
+
+---
+
+## 设计约束（改代码前请先读）
+
+1. **Fail-closed。** 能力不足就拒绝（`422`），不静默降级为无隔离执行。降级必须由请求显式
+   声明（`relax_unsupported`）且服务端策略允许，并且**每一项降级都要出现在 `diagnostics` 里**。
+2. **状态不靠退出码猜。** `MemoryLimitExceeded` / `ProcessLimitExceeded` / `DiskLimitExceeded`
+   只由内核证据判定。所有 `is_kernel_failure()` 的状态强制映射为错误类 verdict，且有单测守着。
+3. **不修改内核接口。** `nsk-core` / `nsk-policy` / `nsk-provider` 不为服务层让步；服务层只调用
+   `nsk-runtime` 的公共 API。
+4. **文件缓存留在服务层。** 不挂进 NSK workspace，不进内核。
+5. **路径两道校验。** 字符串层拒绝绝对路径 / `..` / 反斜杠 / 控制字符；落盘时再
+   `canonicalize()` + `starts_with(root)` 复核符号链接逃逸。
+6. **诊断不丢。** 映射过程中不得吞掉内核 evidence，它们是判定与排障的唯一依据。
+
+---
+
+## 真实内核后端（`NskBackend`）
+
+一个文件：`crates/nsk-server/src/backend/nsk.rs`。执行流程是设计稿 §8.1 的直译：
+
+```
+create(spec) → 写 copyIn → start(id) → wait(id)〔轮询 CancelToken → cancel(id)〕
+             → 读 copyOut → cleanup(id)
+```
+
+几处必须解释的取舍：
+
+1. **能力逐键映射，不压布尔值。** 内核 6 种状态压到 3 种时是保守的：
+   `PermissionDenied` / `NotConfigured` / `Unknown` 都落到 `failed`，只有内核明说
+   "本平台没有这个机制" 才是 `unsupported`。多个备选机制（cgroup / rlimit / watchdog）
+   按 `available > failed > unsupported` 择优。
+2. **五条路径都要 `cleanup`，但不靠人肉 review。** `SandboxCleanup` 在 `create`
+   之前 arm，每条退出路径显式 `release(CleanupPath::*)`；`Drop` 兜住"服务层 504 把
+   future 直接丢掉"这种情况（转后台任务）。审查方式：
+   `git grep -n "CleanupPath::" crates/nsk-server/src/backend/nsk.rs`。
+3. **工作区由服务层删。** `WorkspaceSpec::ephemeral()` 让内核建目录，但
+   `cleanup_on_exit` 被显式关掉 —— `copyOut` 要在 `wait` 之后读，内核删了就读不到。
+   路径按"同一份 `WorkspaceManagerConfig`"派生（`<base>/nsk-ws-<id8>`），有单测直接
+   对着内核的 `prepare` 断言两边一致。
+4. **写不进去/读不出来都要明说。** `copyIn` 落盘失败或越界直接失败；`copyOut` 读不到
+   的路径**不放进** `files`（服务层判 `File Error`），绝不伪造空内容。
+5. **取消要等到终态。** `cancel(id)` 之后仍然 `wait(id)`：只有见到终态才能确认进程树
+   已死，这时 `cleanup` 才有意义。
+
+已知缺口（已记进 `to-do.md`）：
+
+- 内核 `SandboxManager` 没有公开的"移除注册表条目"接口，`create/start/wait` 直连的
+  用法会在长跑服务里累积终态记录（`execute()` 内部会 remove，但我们需要在 start 前
+  写 `copyIn`，用不了它）；
+- `relax_unsupported` 只作用于服务层能力预检，没有传导到内核策略 —— 允许降级时
+  内核仍会按"全隔离"拒绝，需要扩展 `SandboxSpec` 镜像类型（P0-2）。
+
+---
+
+## 术语
+
+- **NSK**（Native Sandbox Kernel）：Rust 编写、跨平台、操作系统原生的程序隔离执行内核。
+  原则是 fail-closed、能力诚实上报、状态确定性判定。仓库外的独立项目。
+- **go-judge**：把沙箱封装成 REST/gRPC 的执行服务，本项目协议形状的参照对象
+  （[repo](https://github.com/criyle/go-judge)、[API](https://docs.goj.ac/api)）。
+- **verdict**：面向 OJ 的判定（`Accepted`、`Time Limit Exceeded`…），是 `SandboxStatus` 的
+  一种面向客户端的投影。
+
+---
+
+## 参考
+
+- 设计稿：[`executor-service-design.md`](./executor-service-design.md)
+- 任务清单：[`to-do.md`](./to-do.md)
+- go-judge：<https://github.com/criyle/go-judge> ｜ <https://docs.goj.ac/api> ｜ <https://docs.goj.ac/example>
