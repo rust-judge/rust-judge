@@ -182,6 +182,17 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 如果还要把 `bwrap` 甚至整套 C/C++ 工具链也塞进同一个文件，那是另一级需求（运行时自解压工具包），
 当前没有实现。
 
+**编译 C/C++ 的两个宿主坑**（Fedora/RHEL 上实测）：
+
+- 沙箱只把 `/usr` 只读挂进来，`/etc` 是空 tmpfs（仅额外挂 `ld.so.cache`、`localtime`）。
+  而 Fedora 的 `/usr/bin/ld` 是 `→ /etc/alternatives/ld` 的符号链接，进沙箱就是断链，
+  `gcc` 链接阶段报 `collect2: fatal error: cannot find 'ld'`。宿主侧绕开：
+  `sudo ln -sf "$(readlink -f /etc/alternatives/ld)" /usr/bin/ld`（`dnf update binutils` 可能把它改回去）。
+- `gcc-c++` 默认不装，`g++`/`c++` 根本不存在；判 C++ 要 `sudo dnf install -y gcc-c++`。
+
+根治办法在内核侧：把 `/etc/alternatives` 加进 `SystemMountSet::readonly_roots`（`nsk-provider-linux/src/mount.rs`），
+所有 alternatives 管理的工具就不会再断链；这属于 NSK 仓库的改动，需要重编内核后随二进制一起升级。
+
 ### Tag 自动发布
 
 `.github/workflows/ci.yml` 在每个 tag push 时触发：
