@@ -57,6 +57,73 @@ impl BackendKind {
     }
 }
 
+/// CORS（跨域）策略。
+///
+/// 浏览器判定同源只看 `协议 + 主机 + 端口`：页面在 `http://host`（80），
+/// API 在 `http://host:5050`，对浏览器来说就是**跨域**。预检不通过，
+/// `fetch` 直接以 `Failed to fetch` 失败，页面上只会看到"连不上执行服务"。
+/// 前端与后端同机不同端口部署（本项目的线上形态）时必须放开，否则页面永远连不上。
+///
+/// 取值（`NSK_CORS_ORIGINS` / `--cors-origins`）：
+///
+/// - 不设置或 `*` → 任意来源（默认，见下）；
+/// - 空串 → 不下发 CORS 头，只适合同源反向代理（最安全）；
+/// - 逗号分隔清单 → 精确匹配的来源，如 `https://judge.example.com`。
+///
+/// 默认放开任意来源是一个**有意的取舍**：这个服务默认不鉴权、端口直接对公网开放，
+/// 任何人都能 `curl` 调 `/run`，CORS 并不是它的鉴权边界。真正需要限制的是鉴权与
+/// 网络层；CORS 只决定"浏览器里的 JS 能不能读响应"。要收紧来源就配清单，
+/// 要收紧调用方就配 `NSK_AUTH_TOKEN`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CorsOrigins {
+    /// 允许任意来源（`Access-Control-Allow-Origin: *`）。
+    #[default]
+    Any,
+    /// 不下发任何 CORS 头。
+    Disabled,
+    /// 精确匹配的来源白名单。
+    List(Vec<String>),
+}
+
+impl CorsOrigins {
+    /// 序列化用名称（启动日志与 `/config` 展示）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Disabled => "disabled",
+            Self::List(_) => "list",
+        }
+    }
+
+    fn parse(raw: &str, source: &str) -> Result<Self, ConfigError> {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            return Ok(Self::Any);
+        }
+        if trimmed.is_empty() {
+            return Ok(Self::Disabled);
+        }
+        let mut list = Vec::new();
+        for item in trimmed.split(',') {
+            let origin = item.trim();
+            if origin.is_empty() {
+                continue;
+            }
+            // 非法头值等到运行时才发现就太晚了：一个拼错的来源会让整层失效。
+            if axum::http::HeaderValue::from_str(origin).is_err() {
+                return Err(ConfigError::new(format!(
+                    "{source} contains an invalid origin: {origin}"
+                )));
+            }
+            list.push(origin.to_string());
+        }
+        if list.is_empty() {
+            return Ok(Self::Disabled);
+        }
+        Ok(Self::List(list))
+    }
+}
+
 /// 服务配置。
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -66,6 +133,8 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     /// 访问令牌；`None` 表示不鉴权（仅建议在 127.0.0.1 上使用）。
     pub auth_token: Option<String>,
+    /// 跨域策略；默认放开任意来源（见 [`CorsOrigins`]）。
+    pub cors: CorsOrigins,
     /// 沙箱工作区的基准目录；`None` 用内核默认（`<tmp>/nsk-workspaces`）。
     ///
     /// 生产上指向一块专用磁盘（避免 /tmp 被写满），测试里指向临时目录，
@@ -99,6 +168,7 @@ impl Default for ServerConfig {
             backend: BackendKind::default(),
             bind: "127.0.0.1:5050".parse().expect("static addr"),
             auth_token: None,
+            cors: CorsOrigins::default(),
             workspace_base: None,
             max_body_bytes: 32 * 1024 * 1024,
             max_parallelism: 8,
@@ -139,6 +209,9 @@ impl ServerConfig {
             if !value.is_empty() {
                 config.auth_token = Some(value);
             }
+        }
+        if let Ok(value) = std::env::var("NSK_CORS_ORIGINS") {
+            config.cors = CorsOrigins::parse(&value, "NSK_CORS_ORIGINS")?;
         }
         if let Ok(value) = std::env::var("NSK_MAX_BODY_BYTES") {
             config.max_body_bytes = parse_usize("NSK_MAX_BODY_BYTES", &value)?;
@@ -207,6 +280,10 @@ impl ServerConfig {
                 "--auth-token" | "-t" => {
                     let value = next_value(args, &mut index, arg)?;
                     self.auth_token = Some(value.to_string());
+                }
+                "--cors-origins" => {
+                    let value = next_value(args, &mut index, arg)?;
+                    self.cors = CorsOrigins::parse(value, "--cors-origins")?;
                 }
                 "--parallelism" | "-p" => {
                     let value = next_value(args, &mut index, arg)?;
@@ -290,6 +367,8 @@ OPTIONS:
         --backend <KIND>             执行后端：nsk（默认，真实内核）或 mock（桩后端，不执行程序）
     -b, --bind <ADDR>             监听地址，默认 127.0.0.1:5050
     -t, --auth-token <TOKEN>      Bearer 令牌鉴权
+        --cors-origins <ORIGINS>  跨域来源：*（默认，任意来源）、空串（关闭，适合同源反代）
+                                  或逗号分隔白名单，如 https://judge.example.com
     -p, --parallelism <N>         并发执行预算，默认 8
         --workspace-base <DIR>    沙箱工作区基准目录，默认 <tmp>/nsk-workspaces
         --allow-relax-unsupported 允许请求摘除本平台不支持的能力要求
@@ -298,7 +377,7 @@ OPTIONS:
     -V, --version                 显示版本
 
 环境变量：
-    NSK_BACKEND, NSK_BIND, NSK_AUTH_TOKEN, NSK_WORKSPACE_BASE, NSK_MAX_BODY_BYTES, NSK_MAX_PARALLELISM,
+    NSK_BACKEND, NSK_BIND, NSK_AUTH_TOKEN, NSK_CORS_ORIGINS, NSK_WORKSPACE_BASE, NSK_MAX_BODY_BYTES, NSK_MAX_PARALLELISM,
     NSK_MAX_OUTPUT_BYTES, NSK_MAX_FILE_BYTES, NSK_FILE_STORE_BYTES,
     NSK_FILE_TTL_SECS, NSK_REQUEST_TIMEOUT_SECS, NSK_ALLOW_RELAX_UNSUPPORTED,
     NSK_VERDICT_MODE, RUST_LOG
@@ -422,5 +501,39 @@ mod tests {
             .apply_args(&["--parallelism".to_string(), "0".to_string()])
             .unwrap_err();
         assert!(err.to_string().contains("max_parallelism"));
+    }
+
+    #[test]
+    fn cors_defaults_to_any_origin() {
+        // 前端与后端同机不同端口是默认部署形态，默认不放开就等于默认连不上。
+        assert_eq!(ServerConfig::default().cors, CorsOrigins::Any);
+    }
+
+    #[test]
+    fn parses_cors_origins() {
+        assert_eq!(CorsOrigins::parse("*", "test").unwrap(), CorsOrigins::Any);
+        assert_eq!(
+            CorsOrigins::parse("  ", "test").unwrap(),
+            CorsOrigins::Disabled,
+            "空串显式关闭（同源反代部署）"
+        );
+        assert_eq!(
+            CorsOrigins::parse(" https://a.example , https://b.example ", "test").unwrap(),
+            CorsOrigins::List(vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string()
+            ])
+        );
+        // 拼错的来源在启动时就要炸，而不是运行时静默失效。
+        assert!(CorsOrigins::parse("https://a.example\nhttps://evil.example", "test").is_err());
+    }
+
+    #[test]
+    fn cli_overrides_cors() {
+        let mut config = ServerConfig::default();
+        config
+            .apply_args(&["--cors-origins".to_string(), "".to_string()])
+            .expect("empty disables cors");
+        assert_eq!(config.cors, CorsOrigins::Disabled);
     }
 }

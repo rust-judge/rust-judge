@@ -26,11 +26,15 @@ pub use state::AppState;
 
 use std::sync::Arc;
 
+use axum::http::header;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
+
+use crate::config::CorsOrigins;
 
 /// 组装路由。
 ///
@@ -38,8 +42,9 @@ use tower_http::trace::TraceLayer;
 /// `/ws`、`/stream`（Phase 3）尚未挂载。
 pub fn router(state: Arc<AppState>) -> Router {
     let max_body_bytes = state.config.max_body_bytes;
+    let cors = cors_layer(&state.config.cors);
 
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(handlers::healthz))
         .route("/version", get(handlers::version))
         .route("/config", get(handlers::config))
@@ -58,6 +63,48 @@ pub fn router(state: Arc<AppState>) -> Router {
             auth::require_token,
         ))
         .layer(RequestBodyLimitLayer::new(max_body_bytes))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .layer(TraceLayer::new_for_http());
+
+    // CORS 必须是最外层：浏览器的预检 `OPTIONS` 不带 `Authorization`，
+    // 放在鉴权层里就会被 401 掉，跨域请求永远过不去。
+    let router = match cors {
+        Some(layer) => router.layer(layer),
+        None => router,
+    };
+
+    router.with_state(state)
+}
+
+/// 按策略构造 CORS 层；`Disabled` 返回 `None`（一个头都不加）。
+fn cors_layer(origins: &CorsOrigins) -> Option<CorsLayer> {
+    let allow_origin = match origins {
+        CorsOrigins::Disabled => return None,
+        CorsOrigins::Any => AllowOrigin::any(),
+        CorsOrigins::List(list) => {
+            // 取值在 config 里已经逐个校验过，这里不可能失败；仍然不 panic：
+            // 一个坏来源最多让这一层拒绝该来源，不该把整个服务打挂。
+            let values: Vec<header::HeaderValue> = list
+                .iter()
+                .filter_map(|origin| header::HeaderValue::from_str(origin).ok())
+                .collect();
+            if values.is_empty() {
+                return None;
+            }
+            AllowOrigin::list(values)
+        }
+    };
+
+    Some(
+        CorsLayer::new()
+            .allow_origin(allow_origin)
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::DELETE,
+                axum::http::Method::OPTIONS,
+            ])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            // 预检结果缓存 10 分钟，避免每次点"运行"都多一个往返。
+            .max_age(std::time::Duration::from_secs(600)),
+    )
 }

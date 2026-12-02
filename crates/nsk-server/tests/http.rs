@@ -282,3 +282,106 @@ async fn unknown_endpoint_returns_json_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "NSK1404");
 }
+
+// ─────────────────────────── CORS ───────────────────────────
+
+/// 预检请求：浏览器的跨域 POST 一定先发这个，必须由 CORS 层在鉴权之前答掉。
+fn preflight(uri: &str, origin: &str, method: &str) -> Request<Body> {
+    Request::builder()
+        .method("OPTIONS")
+        .uri(uri)
+        .header(header::ORIGIN, origin)
+        .header("access-control-request-method", method)
+        .header("access-control-request-headers", "content-type")
+        .body(Body::empty())
+        .expect("valid request")
+}
+
+async fn cors_headers(app: &Router, request: Request<Body>) -> (StatusCode, Option<String>) {
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router should respond");
+    let origin = response
+        .headers()
+        .get("access-control-allow-origin")
+        .map(|v| v.to_str().unwrap_or_default().to_string());
+    (response.status(), origin)
+}
+
+/// 页面在 `http://host`、API 在 `http://host:5050` 是本项目的线上形态：
+/// 端口不同即跨域。这条用例守的就是"前端点运行能不能拿到响应"。
+#[tokio::test]
+async fn preflight_succeeds_for_cross_origin_post() {
+    let (status, origin) =
+        cors_headers(&app(), preflight("/run", "http://118.25.142.110", "POST")).await;
+    assert_eq!(status, StatusCode::OK, "预检不该被 405/401 挡掉");
+    assert_eq!(origin.as_deref(), Some("*"), "默认允许任意来源");
+}
+
+#[tokio::test]
+async fn actual_response_carries_cors_header() {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/run")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ORIGIN, "http://118.25.142.110")
+        .body(Body::from(
+            r#"{"request_id":"c1","cmd":[{"args":["/bin/echo","hi"]}]}"#,
+        ))
+        .expect("valid request");
+    let (status, origin) = cors_headers(&app(), request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        origin.as_deref(),
+        Some("*"),
+        "没有这个头，浏览器会丢弃响应体，页面只能看到 Failed to fetch"
+    );
+}
+
+/// 开了令牌时预检照样要过：预检不带 Authorization，CORS 层必须在鉴权之外。
+#[tokio::test]
+async fn preflight_passes_before_auth() {
+    let config = ServerConfig {
+        auth_token: Some("s3cret".into()),
+        ..ServerConfig::default()
+    };
+    let app = app_with(config, MockBackend::all_available());
+    let (status, origin) =
+        cors_headers(&app, preflight("/run", "https://judge.example.com", "POST")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(origin.is_some());
+}
+
+/// 同源反代部署可以彻底关掉 CORS：一个头都不下发。
+#[tokio::test]
+async fn cors_can_be_disabled() {
+    let config = ServerConfig {
+        cors: nsk_server::config::CorsOrigins::Disabled,
+        ..ServerConfig::default()
+    };
+    let app = app_with(config, MockBackend::all_available());
+    let (status, origin) =
+        cors_headers(&app, preflight("/run", "http://example.com", "POST")).await;
+    assert_ne!(status, StatusCode::OK, "关掉之后预检就是普通请求，会被 405");
+    assert_eq!(origin, None);
+}
+
+/// 白名单模式只对配置的来源放行。
+#[tokio::test]
+async fn cors_list_only_allows_listed_origin() {
+    let config = ServerConfig {
+        cors: nsk_server::config::CorsOrigins::List(vec!["https://judge.example.com".into()]),
+        ..ServerConfig::default()
+    };
+    let app = app_with(config, MockBackend::all_available());
+
+    let (status, origin) =
+        cors_headers(&app, preflight("/run", "https://judge.example.com", "POST")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(origin.as_deref(), Some("https://judge.example.com"));
+
+    let (_, origin) = cors_headers(&app, preflight("/run", "https://evil.example", "POST")).await;
+    assert_eq!(origin, None, "不在清单里的来源不能拿到放行头");
+}

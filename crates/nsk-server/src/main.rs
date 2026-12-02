@@ -116,6 +116,7 @@ async fn main() -> ExitCode {
         provider = %provider.name,
         parallelism = config.max_parallelism,
         auth = config.auth_token.is_some(),
+        cors = config.cors.as_str(),
         "nsk-server listening"
     );
 

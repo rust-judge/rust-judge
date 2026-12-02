@@ -234,7 +234,7 @@ FID=$(jq -r '.file_ids["out.txt"] // empty' <<<"$body")
 if [[ $REAL -eq 0 ]]; then
   printf '  SKIP fileId 复用（mock 后端不会产出文件）\n'
 elif [[ -n "$FID" ]]; then
-  ok "拿到 out.txt 的 fileId（$FID）"
+  ok "拿到 out.txt 的 fileId（${FID}）"
   printf '{"request_id":"smoke-reuse","cmd":[{"args":["/bin/cat","x"],"copy_in":{"x":{"file_id":"%s"}},"copy_out":["stdout"],"cpu_limit_ns":1000000000,"wall_time_ns":5000000000,"memory_limit_bytes":268435456,"process_limit":16}]}' "$FID" >"$TMP/reuse.json"
   run_case "POST /run 用 fileId 复用" "$TMP/reuse.json"
   out_eq "stdout=cached" cached "$(jq -r '.files.stdout // empty' <<<"$body" | tr -d '\r\n')"
@@ -254,6 +254,27 @@ if [[ -n "$UP_ID" ]]; then
   eq "删除后 GET → 404" 404 "$(curl -sS -o /dev/null -w '%{http_code}' ${auth[@]+"${auth[@]}"} "$BASE/file/$UP_ID")"
 else
   bad "上传没拿到 file_id"
+fi
+
+section "跨域：浏览器预检（页面 → API）"
+# 页面在 http://host、API 在 http://host:5050 时，浏览器认定跨域；预检不过，
+# 页面上只会看到 "Failed to fetch"，与实际执行能力无关。
+# ORIGIN=none 表示同源反代部署（浏览器不跨域），显式跳过本项。
+if [[ "${ORIGIN:-}" == "none" ]]; then
+  printf '  SKIP 由 ORIGIN=none 跳过（同源反代部署）\n'
+else
+  cors_origin=${ORIGIN:-http://$(printf '%s' "$BASE" | sed -E 's#^https?://##; s#:[0-9]+$##')}
+  code=$(curl -sS -o /dev/null -D "$TMP/cors.h" -w '%{http_code}' -X OPTIONS "$BASE/run" \
+    -H "Origin: $cors_origin" \
+    -H 'access-control-request-method: POST' \
+    -H 'access-control-request-headers: content-type' 2>/dev/null) || code=000
+  acao=$(tr -d '\r' <"$TMP/cors.h" 2>/dev/null | awk 'tolower($1) == "access-control-allow-origin:" {print $2}')
+  eq "OPTIONS /run 预检 → 200（来源 ${cors_origin}）" 200 "$code"
+  if [[ -n "$acao" ]]; then
+    ok "响应带 Access-Control-Allow-Origin: $acao"
+  else
+    bad "没有 Access-Control-Allow-Origin：浏览器会丢弃响应，页面表现为连不上（检查 NSK_CORS_ORIGINS）"
+  fi
 fi
 
 section "错误路径"

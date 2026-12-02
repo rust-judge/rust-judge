@@ -817,9 +817,14 @@
     <div class="sheet-body">
       <div class="field">
         <label for="fServer">API 地址</label>
-        <input id="fServer" class="mono" placeholder="http://127.0.0.1:5050" />
-        <div class="desc">nsk-server 的根地址。留空表示与当前页面同源（配合反向代理使用）。</div>
+        <input id="fServer" class="mono" placeholder="auto" />
+        <div class="desc">
+          <code>auto</code> = 自动：页面从 <code>http://host</code> 打开就直连同主机的
+          <code>5050</code>（前后端同机部署的默认形态）。留空 = 与页面同源，需要反向代理。
+          也可以填完整地址如 <code>https://judge.example.com</code>。
+        </div>
         <div class="quick">
+          <button data-server="auto">自动</button>
           <button data-server="http://127.0.0.1:5050">本机 5050</button>
           <button data-server="">同源</button>
         </div>
@@ -1071,7 +1076,10 @@
   };
 
   var DEFAULT_SETTINGS = {
-    server: "http://127.0.0.1:5050",
+    // "auto" = 自动：页面从 http://host 打开就直连 host:5050（前后端同机部署），
+    // https 页面只能走同源反代。绝不硬编码 127.0.0.1——那在访客浏览器里
+    // 指向访客自己的电脑，线上部署会直接 "Connection refused"。
+    server: "auto",
     token: "",
     timeMs: 2000,
     memMB: 256,
@@ -1093,7 +1101,23 @@
         });
       }
     } catch (e) { /* localStorage 不可用时用默认值 */ }
+    // 老版本把本机地址存进了 localStorage。那个值在远端访客的浏览器里指向
+    // 访客自己的 127.0.0.1，只会得到 Connection refused——静默迁回 auto，
+    // 否则升级之后页面还是打不开，用户根本想不到要去设置里改回来。
+    if (isLoopbackUrl(s.server) && !isLocalPage()) s.server = "auto";
     return s;
+  }
+
+  function isLoopbackUrl(url) {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?$/i.test(String(url || "").trim());
+  }
+
+  function isLocalPage() {
+    return location.protocol === "file:" ||
+      location.hostname === "127.0.0.1" ||
+      location.hostname === "localhost" ||
+      location.hostname === "::1" ||
+      location.hostname === "";
   }
 
   function saveSettings() {
@@ -1279,9 +1303,33 @@
   /* =========================================================
    * 服务连接
    * ======================================================= */
+  // 页面所在的协议 + 主机名。auto 模式据此推导 API 地址。
+  function pageOrigin() {
+    if (location.protocol === "http:" || location.protocol === "https:") {
+      return location.protocol + "//" + location.hostname;
+    }
+    return "";
+  }
+
   function apiBase() {
-    var s = settings.server || "";
+    var s = String(settings.server || "").trim();
+    if (s.toLowerCase() === "auto") {
+      var origin = pageOrigin();
+      // 直接用 file:// 打开（本地开发）：没有主机名可用，退回本机 5050。
+      if (!origin) return "http://127.0.0.1:5050";
+      // 页面是 https 时直连 http://host:5050 会被浏览器的混合内容策略拦掉，
+      // 唯一可行路径是同源反代；返回空串让请求打回页面自身。
+      if (location.protocol === "https:") return "";
+      return origin + ":5050";
+    }
     return s.replace(/\/+$/, "");
+  }
+
+  // 给人看的地址：空串表示同源
+  function apiBaseLabel() {
+    var base = apiBase();
+    if (base) return base;
+    return pageOrigin() ? pageOrigin() + "（同源）" : "同源";
   }
 
   function apiHeaders(hasBody) {
@@ -1318,7 +1366,10 @@
     return {
       kind: "network",
       title: "无法连接执行服务",
-      message: "浏览器没能拿到响应：服务未启动、地址不对，或跨域（CORS）被拦截。"
+      message: "浏览器没能拿到响应（目标 " + apiBaseLabel() + "）。" +
+        "常见三种原因：① 地址写的是 127.0.0.1，在访客浏览器里指向访客自己的电脑；" +
+        "② 服务端没允许跨域（NSK_CORS_ORIGINS）；③ 页面是 https 但 API 是 http（混合内容）。" +
+        "按 F12 看 Console / Network 里的具体报错。"
     };
   }
 
@@ -1381,7 +1432,7 @@
       label.textContent = "检测执行服务…";
     }
 
-    $("sbServer").textContent = apiBase() || "同源";
+    $("sbServer").textContent = apiBaseLabel();
     if (info && info.provider) {
       $("sbProviderWrap").hidden = false;
       $("sbProvider").textContent = info.provider.name + " / " + info.provider.platform +
@@ -1413,9 +1464,18 @@
 
   function showBanner() {
     var banner = $("banner");
+    var base = apiBase();
+    var reason;
+    if (location.protocol === "https:" && !base) {
+      reason = "页面是 https，浏览器不允许直连 http 的 5050（混合内容），只能把 API 反向代理到同源路径。";
+    } else if (!base) {
+      reason = "当前按同源访问（页面自身地址），需要反向代理把 /version、/run 转发到 nsk-server。";
+    } else {
+      reason = "请确认 nsk-server 已启动并监听 5050，且服务端允许跨域（NSK_CORS_ORIGINS）。";
+    }
     $("bannerText").innerHTML =
-      "未连接到执行服务 <code>" + escapeHtml(apiBase() || "同源") + "</code>。" +
-      "请确认 nsk-server 已启动；若浏览器控制台报 CORS，需要服务端允许跨域或走同源反向代理。";
+      "未连接到执行服务 <code>" + escapeHtml(apiBaseLabel()) + "</code>。" + reason +
+      " 也可以在“设置”里手动填写 API 地址。";
     banner.hidden = false;
   }
   function hideBanner() { $("banner").hidden = true; }
@@ -1461,8 +1521,11 @@
   });
 
   function readSettingsForm() {
+    var server = $("fServer").value.trim();
+    // 统一小写，避免 "Auto" 被当成字面地址发出去
+    if (server.toLowerCase() === "auto") server = "auto";
     return {
-      server: $("fServer").value.trim().replace(/\/+$/, ""),
+      server: server.replace(/\/+$/, ""),
       token: $("fToken").value.trim(),
       timeMs: clampNum($("fTime").value, 100, 15000, 2000),
       memMB: clampNum($("fMem").value, 16, 1024, 256),
@@ -2034,7 +2097,7 @@
     if (codeSaved === null) codeEl.value = LANGS[state.lang].code;
     renderEditor();
 
-    $("sbServer").textContent = apiBase() || "同源";
+    $("sbServer").textContent = apiBaseLabel();
     checkConnection(false);
   }
 

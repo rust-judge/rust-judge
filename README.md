@@ -279,6 +279,43 @@ curl -s localhost:5050/config | jq '.capabilities'
 生产上至少做到：只暴露 5050、前置防火墙/安全组、在反向代理层加限流与来源限制，
 需要身份时再给进程配 `NSK_AUTH_TOKEN`（无需改代码）。
 
+### 前端连不上执行服务（浏览器报 `Failed to fetch`）
+
+页面和 API 在**同一台机器**上，也不等于同源。浏览器只认 `协议 + 主机 + 端口`：
+页面在 `http://host`（80），API 在 `http://host:5050`，端口不同就是跨域，预检不过
+`fetch` 直接失败，页面只会显示"无法连接执行服务"。三层原因按顺序排掉：
+
+1. **地址不能是 `127.0.0.1`。** 页面里的地址是在**访客浏览器**里解析的，写
+   `http://127.0.0.1:5050` 指的是访客自己的电脑。前端默认值 `auto` 会取当前页面的
+   主机名拼 5050（`http://host` → `http://host:5050`），只有 `file://` 直接打开时才退回本机。
+2. **服务端要允许跨域。** 默认 `NSK_CORS_ORIGINS=*`；想收紧就配白名单
+   （`NSK_CORS_ORIGINS=https://judge.example.com`）。别配完白名单忘了把页面地址写进去。
+3. **https 页面不能直连 http 的 5050。** 混合内容会被浏览器硬拦，唯一出路是同源反代：
+
+```caddyfile
+# 页面与 API 同源：API 路径转发到本机 5050，其余交给静态页面。
+# 前端「API 地址」留空即可（同源），不用改代码。
+judge.example.com {
+    @api path /version /config /run /file /file/*
+    handle @api {
+        reverse_proxy 127.0.0.1:5050
+    }
+    handle {
+        root * /opt/rust-judge/frontend
+        file_server
+    }
+}
+```
+
+这时服务端可以把 CORS 彻底关掉（`NSK_CORS_ORIGINS=` 空串）。
+
+自检脚本里有一项专门守这个：预检 `OPTIONS /run` 必须 200 且带
+`Access-Control-Allow-Origin`。同源反代部署（浏览器不跨域）用 `ORIGIN=none` 跳过：
+
+```bash
+ORIGIN=http://118.25.142.110 ./dev/smoke/curl-tests.sh http://118.25.142.110:5050
+```
+
 ### 跑一次 `/run`
 
 ```bash
@@ -335,7 +372,7 @@ curl -s -X DELETE localhost:5050/file/$ID -o /dev/null -w '%{http_code}\n'   # 2
 ### 测试
 
 ```bash
-cargo test --workspace     # 104 个单元/集成测试 + 1 个 doctest（开发机）
+cargo test --workspace     # 113 个单元/集成测试 + 1 个 doctest（开发机）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
@@ -353,7 +390,7 @@ TOKEN=xxx ./dev/smoke/curl-tests.sh https://judge.example.com   # 开了令牌�
 
 覆盖：`/healthz`、`/version`、`/config`（含能力矩阵断言）、`/run` 的 echo / stdin /
 `copy_in` / `gcc 编译运行` / `g++ 编译运行` / 超时 / `copy_out_cached` + `fileId` 复用，以及
-`/file` 上传→下载→删除、非法 JSON / 未知路径 / 空上传 / 未知字段四个错误码。
+`/file` 上传→下载→删除、浏览器跨域预检、非法 JSON / 未知路径 / 空上传 / 未知字段四个错误码。
 `real_kernel=false`（`--backend mock`）时执行类断言自动 SKIP，只验协议；
 宿主没装 `g++` 时 C++ 那条自动 SKIP 而不是 FAIL。
 
@@ -370,7 +407,7 @@ curl -s -X POST http://<host>:5050/run -H 'content-type: application/json' -d '{
 期望 `verdict: "Accepted"` 且 `files.stdout == "hello\n"`；若返回 `422 NSK3000`，
 说明宿主机还缺 `bwrap` / cgroup 能力（见上面「以二进制方式常驻」一节的 `/config` 自检）。
 
-测试分布：`nsk-file-store` 8、`nsk-judge` 40、`nsk-server` 43 + HTTP 集成 13。真实执行另有一套只在 Linux 目标主机上跑的用例，见下节。
+测试分布：`nsk-file-store` 8、`nsk-judge` 40、`nsk-server` 46 + HTTP 集成 18（含 5 项跨域）。真实执行另有一套只在 Linux 目标主机上跑的用例，见下节。
 其中 `backend::nsk` 的 30 项覆盖：13 个状态映射（含序列化名称 / `is_kernel_failure`
 与内核逐变体对齐）、镜像边界常量与内核对齐、`NSK_COMPAT_VERSION` 与内核工作区版本对齐、
 能力逐键映射、限额与工作区映射（含钳制与内核不变量）、relax 降级摘除策略域、
@@ -486,6 +523,7 @@ cargo test -p nsk-server --features linux-integration
 | `--backend` | `NSK_BACKEND` | `nsk` | `nsk`（真实内核，默认）或 `mock`（脚本化结果，必须显式选）；`nsk` 不可用、或装配出内核的桩 provider 时启动失败 |
 | `-b/--bind` | `NSK_BIND` | `127.0.0.1:5050` | 监听地址 |
 | `-t/--auth-token` | `NSK_AUTH_TOKEN` | 无 | Bearer 令牌；**未配置即不鉴权**（全部接口匿名可调）；`/healthz` 始终除外 |
+| `--cors-origins` | `NSK_CORS_ORIGINS` | `*` | 跨域来源：`*`（任意）、空串（关闭，适合同源反代）或逗号分隔白名单 |
 | `-p/--parallelism` | `NSK_MAX_PARALLELISM` | `8` | 并发预算，超限 `429` |
 | `--workspace-base` | `NSK_WORKSPACE_BASE` | 内核默认（`<tmp>/nsk-workspaces`） | 沙箱工作区基准目录；实际工作区在 `<base>/nsk-workspaces/<id>` |
 | | `NSK_MAX_BODY_BYTES` | `32 MiB` | 请求体上限 |
