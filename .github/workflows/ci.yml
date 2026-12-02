@@ -139,14 +139,19 @@ jobs:
               --generate-notes
           fi
 
-  # 打 tag 后部署到 x86_64 云服务器：直接运行二进制，不依赖 systemd。
+  # 打 tag 后部署到 x86_64 云服务器：**直接以二进制方式运行**，不注册 systemd unit，
+  # 也不用 systemctl。进程用 nohup 脱离 SSH 会话，PID 与日志落在 /tmp。
+  #
+  # 鉴权：默认**关闭**——外部用户直接调用接口，不校验任何令牌。服务端本来就把
+  # auth_token 当可选（未配置即放行），所以这里不传 NSK_AUTH_TOKEN 即可；
+  # 以后要开鉴权，给进程加 --auth-token / NSK_AUTH_TOKEN 就能生效，不用改本 job。
+  # 代价是端口对公网开放 = 任何人可提交代码执行，请只暴露 5050 并做好限流/防火墙。
   #
   # 需要的 Secrets：
   #   DEPLOY_HOST          服务器地址/IP
   #   DEPLOY_USER          SSH 用户名
   #   DEPLOY_SSH_KEY       SSH 私钥（OpenSSH 格式）
   #   DEPLOY_KNOWN_HOSTS   可选，建议填 ssh-keyscan -H <host> 的输出；未填时 CI 会首次抓取
-  #   DEPLOY_AUTH_TOKEN    访问令牌，非本机监听时必填
   #
   # 需要的 Variables：
   #   DEPLOY_PORT                 SSH 端口，默认 22
@@ -165,7 +170,6 @@ jobs:
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
       DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
       DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-      DEPLOY_AUTH_TOKEN: ${{ secrets.DEPLOY_AUTH_TOKEN }}
       DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
       DEPLOY_REMOTE_BINARY_PATH: ${{ vars.DEPLOY_REMOTE_BINARY_PATH }}
       DEPLOY_BIND: ${{ vars.DEPLOY_BIND || '0.0.0.0:5050' }}
@@ -189,10 +193,10 @@ jobs:
             echo "DEPLOY_BIND 必须是 IP:端口 形式" >&2
             exit 1
           }
-          if [[ "$DEPLOY_BIND" != 127.0.0.1:* && "$DEPLOY_BIND" != localhost:* && -z "$DEPLOY_AUTH_TOKEN" ]]; then
-            echo "DEPLOY_BIND 不是本机地址时必须配置 Secret DEPLOY_AUTH_TOKEN" >&2
+          [[ "${DEPLOY_BIND##*:}" =~ ^[0-9]+$ ]] || {
+            echo "DEPLOY_BIND 端口必须是数字" >&2
             exit 1
-          fi
+          }
 
       - name: 下载 x86_64 二进制
         uses: actions/download-artifact@v4
@@ -239,18 +243,22 @@ jobs:
 
           ssh -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            bash -s "$DEPLOY_REMOTE_BINARY_PATH" "$remote_tmp" "$DEPLOY_BIND" "$DEPLOY_AUTH_TOKEN" "$DEPLOY_RUN_ARGS" "$DEPLOY_SUDO" "$TAG" <<'REMOTE'
+            bash -s "$DEPLOY_REMOTE_BINARY_PATH" "$remote_tmp" "$DEPLOY_BIND" "$DEPLOY_RUN_ARGS" "$DEPLOY_SUDO" "$TAG" <<'REMOTE'
           set -euo pipefail
           remote_path=$1
           tmp_path=$2
           bind_addr=$3
-          auth_token=$4
-          run_args=$5
-          sudo_prefix=$6
-          tag=$7
+          run_args=$4
+          sudo_prefix=$5
+          tag=$6
 
           if [[ -d "$remote_path" ]]; then
             echo "DEPLOY_REMOTE_BINARY_PATH 指向目录：$remote_path" >&2
+            exit 1
+          fi
+          health_port=${bind_addr##*:}
+          if [[ ! "$health_port" =~ ^[0-9]+$ ]]; then
+            echo "DEPLOY_BIND 端口不合法：$bind_addr" >&2
             exit 1
           fi
           command -v curl >/dev/null 2>&1 || {
@@ -261,52 +269,80 @@ jobs:
           pid_file="/tmp/$(basename "$remote_path").pid"
           log_file="/tmp/$(basename "$remote_path").log"
 
+          # 按 /proc/<pid>/exe 精确识别“同一个二进制”，不靠 pgrep -f 匹配命令行：
+          # 本脚本自己的命令行里也带着 remote_path，用 -f 会把自己杀掉。
+          # 旧的二进制被 mv 覆盖后 exe 会带 " (deleted)" 后缀，比较前先剥掉。
+          running_pids() {
+            local entry exe
+            for entry in /proc/[0-9]*; do
+              exe=$(readlink "$entry/exe" 2>/dev/null) || continue
+              exe=${exe% (deleted)}
+              if [[ "$exe" == "$target_abs" ]]; then
+                printf '%s\n' "${entry#/proc/}"
+              fi
+            done
+            return 0
+          }
+
+          # 覆盖前先算好绝对路径（首次部署时父目录可能还不存在，所以先建目录）。
           ${sudo_prefix} install -d -m 0755 "$(dirname "$remote_path")"
+          target_abs=$(readlink -f "$remote_path")
+
           ${sudo_prefix} install -m 0755 "$tmp_path" "${remote_path}.next"
           ${sudo_prefix} mv -f "${remote_path}.next" "$remote_path"
           rm -f "$tmp_path"
+          "$remote_path" --version
 
-          if [[ -f "$pid_file" ]]; then
-            old_pid=$(cat "$pid_file" 2>/dev/null || true)
-            if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
-              old_cmd=$(ps -p "$old_pid" -o args= 2>/dev/null || true)
-              if [[ "$old_cmd" == *"$remote_path"* ]]; then
-                echo "stopping old pid $old_pid"
-                kill "$old_pid" 2>/dev/null || true
-                for _ in $(seq 1 15); do
-                  kill -0 "$old_pid" 2>/dev/null || break
-                  sleep 1
-                done
-                if kill -0 "$old_pid" 2>/dev/null; then
-                  kill -9 "$old_pid" 2>/dev/null || true
+          old_pids=$(running_pids)
+          if [[ -n "$old_pids" ]]; then
+            echo "stopping old pid(s): $(printf '%s' "$old_pids" | tr '\n' ' ')"
+            # shellcheck disable=SC2086
+            kill $old_pids 2>/dev/null || true
+            alive=1
+            for _ in $(seq 1 20); do
+              alive=0
+              for p in $old_pids; do
+                if kill -0 "$p" 2>/dev/null; then
+                  alive=1
                 fi
+              done
+              if [[ "$alive" -eq 0 ]]; then
+                break
               fi
+              sleep 1
+            done
+            if [[ "$alive" -ne 0 ]]; then
+              echo "old process did not exit in time, sending SIGKILL" >&2
+              # shellcheck disable=SC2086
+              kill -9 $old_pids 2>/dev/null || true
             fi
           fi
+          rm -f "$pid_file"
 
-          read -r -a extra_args <<< "$run_args"
+          # read 在空输入下返回 1，set -e 会直接退出，必须兜住。
+          read -r -a extra_args <<< "$run_args" || true
           : > "$log_file"
-          if command -v setsid >/dev/null 2>&1; then
-            setsid env NSK_BIND="$bind_addr" NSK_AUTH_TOKEN="$auth_token" \
-              "$remote_path" "${extra_args[@]}" >>"$log_file" 2>&1 </dev/null &
-          else
-            nohup env NSK_BIND="$bind_addr" NSK_AUTH_TOKEN="$auth_token" \
-              "$remote_path" "${extra_args[@]}" >>"$log_file" 2>&1 </dev/null &
-          fi
+          # 直接跑二进制：不注册 systemd unit、不需要 systemctl。
+          # nohup 让它忽略 SIGHUP，stdin 接 /dev/null，输出进日志文件。
+          # 注意这**不是**守护进程：机器重启或进程崩溃后不会自动拉起，需重新部署。
+          nohup env NSK_BIND="$bind_addr" "$remote_path" ${extra_args[@]+"${extra_args[@]}"} \
+            >>"$log_file" 2>&1 </dev/null &
           new_pid=$!
-          printf '%s\n' "$new_pid" > "$pid_file"
 
-          health_port=${bind_addr##*:}
           health_url="http://127.0.0.1:${health_port}/healthz"
           for _ in $(seq 1 30); do
-            if kill -0 "$new_pid" 2>/dev/null && curl -fsS "$health_url" >/dev/null 2>&1; then
-              echo "deployed $tag; pid=$new_pid; healthz ok"
+            if kill -0 "$new_pid" 2>/dev/null && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
+              printf '%s\n' "$new_pid" > "$pid_file"
+              echo "deployed $tag; pid=$new_pid; bind=$bind_addr; auth=disabled; healthz ok"
               exit 0
             fi
-            kill -0 "$new_pid" 2>/dev/null || break
+            if ! kill -0 "$new_pid" 2>/dev/null; then
+              echo "进程在启动阶段退出" >&2
+              break
+            fi
             sleep 1
           done
-          echo "service failed to become healthy; log:" >&2
-          cat "$log_file" >&2 || true
+          echo "部署失败：$health_url 未就绪；进程日志（$log_file）：" >&2
+          tail -n 100 "$log_file" >&2 || true
           exit 1
           REMOTE

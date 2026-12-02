@@ -200,6 +200,32 @@ git push origin v0.1.0
 CI 默认从 `smile-yan/nsk` 的 `main` 分支取内核源码。若要把某个 tag 与特定内核版本绑定，
 可在仓库 Variables 里设置 `NSK_REF`，CI 与发布构建都会用它作为内核检出 ref。
 
+### 以二进制方式常驻（不装 systemd）
+
+打 tag 后 CI 会通过 SSH 把 x86_64 静态二进制传到服务器并**直接运行**，不创建
+`rust-judge.service`、也不调用 `systemctl`。手工做同样的事：
+
+```bash
+install -m 0755 nsk-server /opt/rust-judge/nsk-server
+nohup env NSK_BIND=0.0.0.0:5050 /opt/rust-judge/nsk-server \
+  >>/tmp/nsk-server.log 2>&1 </dev/null &
+echo $! > /tmp/nsk-server.pid
+curl -fsS http://127.0.0.1:5050/healthz
+```
+
+- 进程不注册为服务：**机器重启或进程崩溃后不会自动拉起**，需要重新部署或手工启动；
+- PID / 日志在 `/tmp/nsk-server.{pid,log}`；重部署时 CI 按 `/proc/<pid>/exe` 精确找旧进程先停后起；
+- 想开机自启就只能另加 systemd unit / supervisor，这不属于当前流水线的行为。
+
+### 鉴权：默认关闭
+
+`--auth-token` / `NSK_AUTH_TOKEN` 是**可选**的：不配置时中间件直接放行（`/healthz` 本来就不鉴权），
+外部用户可以匿名调用 `/run`。部署流水线为了对外直接可用，**不注入**任何令牌。
+
+代价要说清楚：端口一旦对公网开放，任何人都能提交代码让服务器执行——沙箱隔离是唯一防线。
+生产上至少做到：只暴露 5050、前置防火墙/安全组、在反向代理层加限流与来源限制，
+需要身份时再给进程配 `NSK_AUTH_TOKEN`（无需改代码）。
+
 ### 跑一次 `/run`
 
 ```bash
@@ -377,7 +403,7 @@ cargo test -p nsk-server --features linux-integration
 | --- | --- | --- | --- |
 | `--backend` | `NSK_BACKEND` | `nsk` | `nsk`（真实内核，默认）或 `mock`（脚本化结果，必须显式选）；`nsk` 不可用、或装配出内核的桩 provider 时启动失败 |
 | `-b/--bind` | `NSK_BIND` | `127.0.0.1:5050` | 监听地址 |
-| `-t/--auth-token` | `NSK_AUTH_TOKEN` | 无 | Bearer 令牌；`/healthz` 除外 |
+| `-t/--auth-token` | `NSK_AUTH_TOKEN` | 无 | Bearer 令牌；**未配置即不鉴权**（全部接口匿名可调）；`/healthz` 始终除外 |
 | `-p/--parallelism` | `NSK_MAX_PARALLELISM` | `8` | 并发预算，超限 `429` |
 | `--workspace-base` | `NSK_WORKSPACE_BASE` | 内核默认（`<tmp>/nsk-workspaces`） | 沙箱工作区基准目录；实际工作区在 `<base>/nsk-workspaces/<id>` |
 | | `NSK_MAX_BODY_BYTES` | `32 MiB` | 请求体上限 |
