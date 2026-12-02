@@ -237,22 +237,23 @@ curl -fsS http://127.0.0.1:5050/healthz
 
 `web/index.html` 是纯静态页面，与后端跑在同一台机器上，由流水线在**每次打 tag** 时一起上传：
 
-- 目标位置由仓库 Variable `DEPLOY_REMOTE_WEB_PATH` 指定，必须写成「绝对路径 + 文件名」，
-  例如 `/opt/rust-judge/web/index.html`；值不合法（相对路径、以 `/` 结尾、缺文件名）会在
-  部署前就报错退出，不会动线上文件；
+- 目标位置由仓库 Variable `DEPLOY_REMOTE_WEB_PATH` 指定，写**目录**即可，文件名固定 `index.html`：
+  `/opt/rust-judge/frontend` → `/opt/rust-judge/frontend/index.html`；也可以直接写成以
+  `.html` / `.htm` 结尾的完整路径。必须是绝对路径，缺失或写成相对路径会在部署前就报错退出，
+  不会动线上文件；
 - **已存在即强制覆盖**：先 `scp` 到远端 `/tmp`，`install -m 0644` 到同目录的 `.next` 暂存文件，
   校验 sha256 与本地一致后再 `mv -f` 原子替换——传坏了不会让线上出现半个页面，旧页面保持不变；
-- 首次发布时父目录不存在会自动 `install -d` 创建；权限走 `DEPLOY_SUDO`（默认 `sudo -n`），
+- 首次发布时目录不存在会自动 `install -d` 创建；权限走 `DEPLOY_SUDO`（默认 `sudo -n`），
   目录属主是 root（如 `/var/www/html`）时也能写；
 - 不需要重启任何服务：nginx 之类直接读盘，刷新页面就是新版本；
 - 页面内容会做基本校验（存在、非空、含 `<html`），避免把空文件或错误文件推上线。
 
-手工做同样的事：
+手工做同样的事（`DEPLOY_REMOTE_WEB_PATH=/opt/rust-judge/frontend`）：
 
 ```bash
 scp web/index.html user@server:/tmp/index.html
-ssh user@server 'sudo -n install -d -m 0755 /opt/rust-judge/web \
-  && sudo -n install -m 0644 /tmp/index.html /opt/rust-judge/web/index.html'
+ssh user@server 'sudo -n install -d -m 0755 /opt/rust-judge/frontend \
+  && sudo -n install -m 0644 /tmp/index.html /opt/rust-judge/frontend/index.html'
 ```
 
 部署相关的 Secrets / Variables 全表见 `.github/workflows/ci.yml` 中 `deploy` job 的注释。

@@ -157,8 +157,8 @@ jobs:
   # 需要的 Variables：
   #   DEPLOY_PORT                 SSH 端口，默认 22
   #   DEPLOY_REMOTE_BINARY_PATH   远程二进制完整路径，如 /opt/rust-judge/nsk-server
-  #   DEPLOY_REMOTE_WEB_PATH      远端 index.html 完整路径，如 /opt/rust-judge/web/index.html
-  #                               （前端页面与后端同机部署，每次打 tag 覆盖上传）
+  #   DEPLOY_REMOTE_WEB_PATH      远端存放 index.html 的目录，如 /opt/rust-judge/frontend
+  #                               （也可写成完整 .html 路径；每次打 tag 覆盖上传）
   #   DEPLOY_BIND                 服务监听地址，默认 0.0.0.0:5050
   #   DEPLOY_RUN_ARGS             可选，附加命令行参数
   #   DEPLOY_SUDO                 sudo 前缀，默认 "sudo -n"；若以 root 登录且无 sudo，设为 "env"
@@ -188,28 +188,18 @@ jobs:
           : "${DEPLOY_USER:?请配置 Secret DEPLOY_USER}"
           : "${DEPLOY_SSH_KEY:?请配置 Secret DEPLOY_SSH_KEY}"
           : "${DEPLOY_REMOTE_BINARY_PATH:?请配置 Variable DEPLOY_REMOTE_BINARY_PATH}"
-          : "${DEPLOY_REMOTE_WEB_PATH:?请配置 Variable DEPLOY_REMOTE_WEB_PATH（远端 index.html 的完整路径）}"
+          : "${DEPLOY_REMOTE_WEB_PATH:?请配置 Variable DEPLOY_REMOTE_WEB_PATH（远端存放 index.html 的目录，或完整 .html 路径）}"
           : "${DEPLOY_BIND:?请配置 Variable DEPLOY_BIND}"
           [[ "$DEPLOY_PORT" =~ ^[0-9]+$ ]] || {
             echo "DEPLOY_PORT 必须是数字" >&2
             exit 1
           }
-          # 远端页面路径必须是「绝对路径 + 文件名」，否则 dirname/basename 会算错目录。
+          # 只接受绝对路径：远端目录可能是 /opt/... 或 /var/www/...，
+          # 相对路径在 sudo 下会落到 root 的当前目录，行为不可预期。
           [[ "$DEPLOY_REMOTE_WEB_PATH" == /* ]] || {
             echo "DEPLOY_REMOTE_WEB_PATH 必须是绝对路径：$DEPLOY_REMOTE_WEB_PATH" >&2
             exit 1
           }
-          [[ "$DEPLOY_REMOTE_WEB_PATH" != */ ]] || {
-            echo "DEPLOY_REMOTE_WEB_PATH 必须指向具体文件名（不要以 / 结尾）" >&2
-            exit 1
-          }
-          case "${DEPLOY_REMOTE_WEB_PATH##*/}" in
-            *.*) ;;
-            *)
-              echo "DEPLOY_REMOTE_WEB_PATH 必须带文件名，如 /opt/rust-judge/web/index.html" >&2
-              exit 1
-              ;;
-          esac
           [[ "$DEPLOY_BIND" == *:* ]] || {
             echo "DEPLOY_BIND 必须是 IP:端口 形式" >&2
             exit 1
@@ -388,6 +378,8 @@ jobs:
           REMOTE
 
       # 前端页面与后端同机：把仓库里的 web/index.html 覆盖上传到 DEPLOY_REMOTE_WEB_PATH。
+      # 该变量写目录即可（如 /opt/rust-judge/frontend），文件名固定为 index.html；
+      # 若写成以 .html/.htm 结尾的完整路径，则按该文件名落盘。
       # 先落到远端 /tmp，再用 install + mv 原子替换——直接 scp 到目标路径的话，
       # 浏览器/反向代理可能在写入过程中读到被截断的半个页面。
       # 目标目录首次发布时可能不存在，用 install -d 建出来；已存在的文件强制覆盖。
@@ -408,6 +400,16 @@ jobs:
             echo "$index 不像 HTML（找不到 <html 标签），拒绝覆盖线上页面" >&2
             exit 1
           fi
+
+          # DEPLOY_REMOTE_WEB_PATH 两种写法都认：
+          #   /opt/rust-judge/frontend              -> /opt/rust-judge/frontend/index.html
+          #   /opt/rust-judge/frontend/index.html   -> 原样使用
+          case "$DEPLOY_REMOTE_WEB_PATH" in
+            *.html | *.htm) web_file=$DEPLOY_REMOTE_WEB_PATH ;;
+            *) web_file="${DEPLOY_REMOTE_WEB_PATH%/}/index.html" ;;
+          esac
+          echo "target: $web_file"
+
           local_sum=$(sha256sum "$index" | awk '{print $1}')
           echo "web/index.html size=$(wc -c < "$index") sha256=$local_sum"
 
@@ -418,7 +420,7 @@ jobs:
           # 同“上传二进制”那步：ssh 会把 argv 拼成命令串让远端 shell 重新分词，
           # 用 %q 转义后才不会因为空值或空格导致位置参数错位。
           remote_cmd=$(printf 'bash -s %q %q %q %q %q' \
-            "$remote_tmp" "$DEPLOY_REMOTE_WEB_PATH" "$DEPLOY_SUDO" "$local_sum" "$TAG")
+            "$remote_tmp" "$web_file" "$DEPLOY_SUDO" "$local_sum" "$TAG")
           ssh -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "${DEPLOY_USER}@${DEPLOY_HOST}" "$remote_cmd" <<'REMOTE'
           set -euo pipefail
