@@ -1,6 +1,7 @@
 name: Probe external access
 on:
-  workflow_dispatch:
+  push:
+    branches: [probe-external]
 jobs:
   probe:
     runs-on: ubuntu-latest
