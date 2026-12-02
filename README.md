@@ -149,6 +149,57 @@ cargo build --release
 `NSK_BACKEND=nsk` 与 `--backend nsk` 等价（且是默认值）；内核不可用时启动直接失败，不降级。
 没有内核的机器（CI、只联调协议）要显式 `--backend mock`，否则启动就会报错退出。
 
+### 单二进制部署
+
+服务本身可以构建成**一个静态链接的 Linux ELF**：`nsk-server` crate、三个 workspace crate、
+NSK 内核 crate 以及 musl libc 全部链进去，服务器上不需要 Rust 工具链、不需要 `../erustcn`
+仓库、也不需要安装 glibc 运行库：
+
+```bash
+./dev/single-binary/build.sh          # x86_64 + aarch64
+./dev/single-binary/build.sh x86_64   # 只构建一个架构
+
+scp dist/nsk-server-x86_64-linux-musl user@server:/opt/nsk/nsk-server
+ssh user@server 'chmod +x /opt/nsk/nsk-server && /opt/nsk/nsk-server --version'
+```
+
+构建依赖 [`zig`](https://ziglang.org/download/)（作为 musl 链接器驱动；macOS/Linux/Windows
+宿主机都能交叉构建）与 Rust musl target（脚本会自动 `rustup target add`）。产物形如：
+
+```text
+dist/nsk-server-x86_64-linux-musl   # ELF 64-bit x86-64, statically linked, stripped
+dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked, stripped
+```
+
+**边界要说清楚**：这个“单二进制”覆盖的是**后端服务自身的代码与 Rust/musl 依赖**。
+下面三样是宿主操作系统能力，不属于可以编进 Rust ELF 的东西：
+
+- `bubblewrap`（`bwrap`）：仍需在服务器 `PATH` 中；
+- cgroup v2 委派与 `cpu/memory/pids` 控制器：由内核与 systemd 配置决定；
+- `gcc` / `g++` 及头文件、库：编译 C/C++ 时由沙箱从宿主只读挂载的 `/usr` 提供。
+
+也就是说：部署从「两个源码仓库 + Rust 工具链 + cargo build」简化成「拷贝一个文件 + 配好宿主隔离能力」。
+如果还要把 `bwrap` 甚至整套 C/C++ 工具链也塞进同一个文件，那是另一级需求（运行时自解压工具包），
+当前没有实现。
+
+### Tag 自动发布
+
+`.github/workflows/ci.yml` 在每个 tag push 时触发：
+
+1. 跑全量测试（`fmt` + `clippy` + `test`）；
+2. 矩阵构建 `x86_64` 与 `aarch64` 两个静态二进制；
+3. 生成 `SHA256SUMS`；
+4. 创建/更新同名 GitHub Release，并把 `nsk-server-*-linux-musl` 与 `SHA256SUMS` 传上去。
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+# 完成后在 GitHub Releases 页面下载两个架构的静态二进制
+```
+
+CI 默认从 `smile-yan/nsk` 的 `main` 分支取内核源码。若要把某个 tag 与特定内核版本绑定，
+可在仓库 Variables 里设置 `NSK_REF`，CI 与发布构建都会用它作为内核检出 ref。
+
 ### 跑一次 `/run`
 
 ```bash
