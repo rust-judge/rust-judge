@@ -95,6 +95,9 @@ pub fn prepare(request: RunRequest, config: &JudgeConfig) -> Result<PreparedRun,
     if mapped.spec.limits.max_processes.is_some() {
         required.push(capability::LIMIT_PROCESSES);
     }
+    if mapped.spec.limits.max_disk_bytes.is_some() {
+        required.push(capability::LIMIT_DISK);
+    }
 
     Ok(PreparedRun {
         request_id: request.request_id,
@@ -250,6 +253,7 @@ fn build_cmd(
         max_processes: cmd.process_limit,
         cpu_rate_limit_milli: cmd.cpu_rate_limit_milli,
         max_file_size_bytes: Some(config.max_file_bytes),
+        max_disk_bytes: cmd.max_disk_bytes,
         max_output_bytes: Some(output_total),
     };
 
@@ -495,6 +499,25 @@ mod tests {
         assert!(prepared
             .required_capabilities
             .contains(&capability::LIMIT_MEMORY));
+    }
+
+    /// 磁盘限额是显式字段（不靠内核 64 MiB 的隐含默认），
+    /// 且一旦给出就必须进入能力预检：没有看门狗的平台上不能静默放行。
+    #[test]
+    fn maps_disk_limit_and_requires_the_capability() {
+        let req = parse(r#"{"cmd": [{"args": ["/bin/sh"], "max_disk_bytes": 8388608}]}"#);
+        let prepared = prepare(req, &JudgeConfig::default()).expect("should map");
+        assert_eq!(prepared.spec.limits.max_disk_bytes, Some(8 * 1024 * 1024));
+        assert!(prepared
+            .required_capabilities
+            .contains(&capability::LIMIT_DISK));
+
+        let req = parse(r#"{"cmd": [{"args": ["/bin/sh"]}]}"#);
+        let prepared = prepare(req, &JudgeConfig::default()).expect("should map");
+        assert_eq!(prepared.spec.limits.max_disk_bytes, None);
+        assert!(!prepared
+            .required_capabilities
+            .contains(&capability::LIMIT_DISK));
     }
 
     #[test]

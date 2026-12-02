@@ -32,6 +32,8 @@ pub struct Executor {
     files: Arc<FileStore>,
     config: JudgeConfig,
     permits: Arc<Semaphore>,
+    /// 服务级取消令牌：进程关停时置位，所有在途执行都会看到取消。
+    shutdown: CancelToken,
 }
 
 impl Executor {
@@ -47,7 +49,14 @@ impl Executor {
             files,
             config,
             permits,
+            shutdown: CancelToken::new(),
         }
+    }
+
+    /// 挂上服务级取消令牌（关停时统一取消在途执行）。
+    pub fn with_shutdown_token(mut self, token: CancelToken) -> Self {
+        self.shutdown = token;
+        self
     }
 
     /// 配置快照。
@@ -138,7 +147,9 @@ impl Executor {
             spec.copy_in.insert(path.clone(), bytes);
         }
 
-        let cancel = CancelToken::new();
+        // 单次执行的令牌挂在服务级令牌下：关停时父令牌置位，
+        // 在途执行无需额外登记就会走取消路径。
+        let cancel = CancelToken::child_of(&self.shutdown);
         let outcome = match tokio::time::timeout(
             self.config.request_timeout,
             self.backend.execute(spec, cancel.handle()),

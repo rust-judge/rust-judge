@@ -108,6 +108,13 @@ pub struct ResourceLimits {
     pub cpu_rate_limit_milli: Option<u32>,
     /// 单个文件大小上限，字节。
     pub max_file_size_bytes: Option<u64>,
+    /// 工作区总量上限，字节。
+    ///
+    /// 不是硬配额：内核用工作区看门狗**反应式**执行（采样 → 超限杀树 →
+    /// 以 `disk_limit_hits` 证据判定 `DiskLimitExceeded`，见设计稿 §7.4）。
+    /// 因此 `None` 时内核沿用 `minimal()` 的 64 MiB 参考值——这是唯一一个
+    /// 「未要求也有隐形上限」的字段，写放大程序时需要显式抬高。
+    pub max_disk_bytes: Option<u64>,
     /// 输出总量上限，字节。
     pub max_output_bytes: Option<u64>,
 }

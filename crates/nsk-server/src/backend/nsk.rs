@@ -145,12 +145,17 @@ impl NskBackend {
     /// 装配即探测：provider 不可用（缺 bubblewrap、缺 cgroup 等）时返回错误，
     /// 由启动流程决定是否终止进程——绝不悄悄降级成桩后端。
     pub async fn new() -> Result<Self, BackendError> {
+        Self::from_config(NskBackendConfig::default()).await
+    }
+
+    /// 用当前平台的默认 provider + 显式配置装配后端。
+    pub async fn from_config(config: NskBackendConfig) -> Result<Self, BackendError> {
         let provider = nsk_runtime::create_default_provider()
             .map_err(|err| kernel_error(&err, &[]))
             .map_err(|err| {
                 BackendError::Internal(format!("cannot create the platform provider: {err}"))
             })?;
-        Self::with_provider(provider, NskBackendConfig::default()).await
+        Self::with_provider(provider, config).await
     }
 
     /// 用给定 provider 装配后端（测试注入 mock provider 用）。
@@ -545,6 +550,15 @@ fn build_policy(
             validation::MIN_FILE_SIZE_BYTES,
             validation::MAX_FILE_SIZE_BYTES,
         );
+    }
+    // 磁盘限额：内核没有硬配额，靠工作区看门狗反应式执行（§7.4）；
+    // 越界只钳制不改语义，`None` 时保留 minimal() 的 64 MiB 参考值。
+    if let Some(bytes) = limits.max_disk_bytes {
+        let clamped = bytes.clamp(validation::MIN_DISK_BYTES, validation::MAX_DISK_BYTES);
+        if clamped != bytes {
+            push_clamp_note(diagnostics, "max_disk_bytes", bytes, clamped);
+        }
+        policy.resources.max_disk_bytes = clamped;
     }
 
     // 输出限额：`combined_limit_bytes` 由内核 supervisor 原生实施
@@ -1338,6 +1352,7 @@ mod tests {
                 max_processes: Some(8),
                 cpu_rate_limit_milli: Some(1500),
                 max_file_size_bytes: Some(1024 * 1024),
+                max_disk_bytes: Some(32 * 1024 * 1024),
                 max_output_bytes: Some(4096),
             },
             output: OutputPolicy {

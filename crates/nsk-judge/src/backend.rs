@@ -75,11 +75,18 @@ impl BackendError {
 
 /// 取消信号。
 ///
-/// Phase 1 只用它把服务端超时/客户端断开传导给后端；真实内核接入后
-/// 应映射到 `SandboxManager::cancel`。
+/// 两层用途：
+///
+/// 1. 单次执行：服务层超时 / 客户端断开时置位，后端把它映射到
+///    `SandboxManager::cancel`；
+/// 2. 服务级：进程收到 `SIGTERM` 时由一个**父令牌**统一取消所有在途执行
+///    （[`CancelToken::child_of`] 派生），这样关停不需要维护"在途请求表"，
+///    也不会漏掉在取消与关停之间新起来的请求。
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
+    /// 父令牌：任一祖先被取消，本令牌即视为已取消。
+    parent: Option<Arc<CancelToken>>,
 }
 
 impl CancelToken {
@@ -88,21 +95,37 @@ impl CancelToken {
         Self::default()
     }
 
+    /// 派生一个共享同一标志的句柄。
+    pub fn handle(&self) -> Self {
+        Self {
+            flag: Arc::clone(&self.flag),
+            parent: self.parent.clone(),
+        }
+    }
+
+    /// 派生一个"父令牌被取消时我也取消"的独立令牌。
+    ///
+    /// 自己的 [`CancelToken::cancel`] 只影响自己，不会反向取消父令牌——
+    /// 一次请求的业务取消绝不能让整个服务停摆。
+    pub fn child_of(parent: &CancelToken) -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            parent: Some(Arc::new(parent.clone())),
+        }
+    }
+
     /// 触发取消（幂等）。
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
     }
 
-    /// 是否已取消。
+    /// 是否已取消（含父令牌）。
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
-    }
-
-    /// 派生一个共享同一标志的句柄。
-    pub fn handle(&self) -> Self {
-        Self {
-            flag: self.flag.clone(),
-        }
+            || self
+                .parent
+                .as_deref()
+                .is_some_and(CancelToken::is_cancelled)
     }
 }
 
@@ -128,4 +151,36 @@ pub trait ExecutorBackend: Send + Sync + 'static {
         spec: SandboxSpec,
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<SandboxOutcome, BackendError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_cancellation_propagates_to_children() {
+        let service = CancelToken::new();
+        let run = CancelToken::child_of(&service);
+        let backend_view = run.handle();
+
+        assert!(!run.is_cancelled());
+        service.cancel();
+        // 关停路径：父令牌置位后，后端手里的句柄立刻可见。
+        assert!(run.is_cancelled());
+        assert!(backend_view.is_cancelled());
+    }
+
+    #[test]
+    fn child_cancellation_does_not_touch_the_parent() {
+        let service = CancelToken::new();
+        let other = CancelToken::child_of(&service);
+
+        let run = CancelToken::child_of(&service);
+        run.cancel();
+
+        assert!(run.is_cancelled());
+        assert!(!service.is_cancelled());
+        // 一次请求的业务取消不能让同服务的其它请求一起停摆。
+        assert!(!other.is_cancelled());
+    }
 }

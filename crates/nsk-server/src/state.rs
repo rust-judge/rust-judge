@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nsk_file_store::FileStore;
-use nsk_judge::backend::{ExecutorBackend, ProviderInfo};
+use nsk_judge::backend::{CancelToken, ExecutorBackend, ProviderInfo};
 use nsk_judge::Executor;
 
 use crate::config::ServerConfig;
@@ -17,6 +17,8 @@ pub struct AppState {
     pub files: Arc<FileStore>,
     /// 服务配置。
     pub config: ServerConfig,
+    /// 服务级取消令牌：关停时置位，在途执行全部走取消路径。
+    shutdown: CancelToken,
     started_at: Instant,
 }
 
@@ -24,18 +26,27 @@ impl AppState {
     /// 按配置装配状态。
     pub fn new(backend: Arc<dyn ExecutorBackend>, config: ServerConfig) -> Arc<Self> {
         let files = Arc::new(FileStore::new(config.file_store_config()));
-        let executor = Arc::new(Executor::new(
-            backend,
-            Arc::clone(&files),
-            config.judge_config(),
-        ));
+        let shutdown = CancelToken::new();
+        let executor = Arc::new(
+            Executor::new(backend, Arc::clone(&files), config.judge_config())
+                .with_shutdown_token(shutdown.clone()),
+        );
 
         Arc::new(Self {
             executor,
             files,
             config,
+            shutdown,
             started_at: Instant::now(),
         })
+    }
+
+    /// 服务级取消句柄（给信号处理用）。
+    ///
+    /// 置位后：在途执行的轮询会看到取消 → 后端映射成 `cancel(id)` →
+    /// 等内核确认终态 → 回收工作区，`/run` 以 `Cancelled` 返回。
+    pub fn shutdown_token(&self) -> CancelToken {
+        self.shutdown.clone()
     }
 
     /// 已运行时长。

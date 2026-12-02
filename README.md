@@ -33,7 +33,7 @@ $ curl -s localhost:5050/version | jq .provider
 | 状态 → verdict 映射（含内核失败强制错误化） | ✅ 可用 |
 | 文件缓存（`fileId` / TTL / 容量上限 / 作用域清理） | ✅ 可用（内存后端） |
 | 并发预算（超限 `429`）、服务层超时（`504`） | ✅ 可用 |
-| 真实进程执行与隔离（`--backend nsk`） | ✅ 代码就绪；Linux 生产主机待 P0-3 集成验证 |
+| 真实进程执行与隔离（`--backend nsk`） | ✅ Linux 实机验收通过（bubblewrap + cgroup v2，见「Linux 集成测试」） |
 | `/metrics`、gRPC、`/ws`、`/stream` | ⬜ Phase 2 / 3 |
 
 启动日志会逐键打印平台能力（`available` / `unsupported` / `failed`），`/config` 里是同一份快照。
@@ -190,17 +190,55 @@ curl -s -X DELETE localhost:5050/file/$ID -o /dev/null -w '%{http_code}\n'   # 2
 ### 测试
 
 ```bash
-cargo test --workspace     # 95 个单元/集成测试 + 1 个 doctest
+cargo test --workspace     # 95 个单元/集成测试 + 1 个 doctest（开发机）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-测试分布：`nsk-file-store` 8、`nsk-judge` 37、`nsk-server` 37 + HTTP 集成 13。
+测试分布：`nsk-file-store` 8、`nsk-judge` 40、`nsk-server` 37 + HTTP 集成 13。
+真实执行另有一套只在 Linux 目标主机上跑的用例，见下节。
 其中 `backend::nsk` 的 30 项覆盖：13 个状态映射（含序列化名称 / `is_kernel_failure`
 与内核逐变体对齐）、镜像边界常量与内核对齐、`NSK_COMPAT_VERSION` 与内核工作区版本对齐、
 能力逐键映射、限额与工作区映射（含钳制与内核不变量）、relax 降级摘除策略域、
 工作区路径与内核一致、fail-closed 拒绝，以及 create→copyIn→start→wait→copyOut→cleanup
 全链路（成功 / 失败 / 取消 / relax 降级四条路径都会断言**不残留工作区**）。
+
+### Linux 集成测试（P0-3）
+
+`tests/http.rs` 跑在桩后端上；**真正执行程序**的验收在
+`crates/nsk-server/tests/linux.rs`，由 `linux-integration` feature 开关：
+
+```bash
+# 目标主机：delegated cgroup v2 + bubblewrap
+cargo test -p nsk-server --features linux-integration
+
+# 没有目标主机时用容器（--privileged + --cgroupns=host）
+./dev/linux-it/run.sh                  # 全部用例
+./dev/linux-it/run.sh sigterm          # 只跑匹配名字的用例
+```
+
+每个用例拉起一个**真实的** `nsk-server` 进程（`NSK_BACKEND=nsk`），经 HTTP 打进去，
+断言内核给出的状态、证据与副作用：
+
+| 用例 | 断言的是什么 |
+| --- | --- |
+| `host_reports_a_real_kernel_and_the_required_capabilities` | `/version` 报 `real_kernel: true`，且 12 项能力全部 `available`（环境不对时这条先失败，给的是"缺什么"而不是超时） |
+| `executes_a_real_program_and_returns_its_files` | copy_in → 执行 → copy_out 闭环、退出码、用量、**执行结束不残留工作区** |
+| `wall_clock_limit_is_enforced` | 墙钟 1s 级别的 TLE，且 `wall_time_ns` 贴着限额而不是跑满程序自己的 sleep |
+| `memory_limit_is_enforced_with_oom_evidence` | cgroup `memory.max` 触发 OOM，`memory_bytes` 贴着限额（不是靠退出码猜） |
+| `process_limit_is_enforced` | `pids.max` 生效 → `Process Limit Exceeded` |
+| `output_is_truncated_at_the_limit` | `Output Limit Exceeded`，且 `files.stdout` 恰好是被保留的前缀 |
+| `disk_limit_is_enforced_by_the_workspace_watchdog` | 工作区超写被看门狗杀树（`NSK4300`），判定来自 `disk_limit_hits` 证据 |
+| `copy_out_refuses_a_symlink_that_escapes_the_workspace` | 沙箱里 `ln -s /etc/passwd leak` 后读不回：`File Error` + `NSK1301`，响应里没有宿主内容 |
+| `insufficient_capabilities_return_422_without_creating_a_sandbox` | 缺隔离机制时 `422` + `NSK3000`（预检拒绝，不是运行期 `NSK5001`）、**没有沙箱目录、没有 bwrap 进程** |
+| `sigterm_cancels_in_flight_execution_and_reaps_the_process_tree` | `kill -TERM` 服务 → 在途执行被取消 → 进程树消失（按 `/proc` 里的标记断言）→ 工作区被回收 |
+
+> 失败信息自带「服务端日志尾部 + 响应体」：看到的是 cgroup / bwrap 的具体报错，
+> 而不是一个光秃秃的超时。
+
+关停链路本身也在这一项里落地：`SIGTERM` 先置服务级 `CancelToken`（所有在途执行
+通过 `CancelToken::child_of` 继承），再让 axum 停止收新连接并排空；排空有 15s 硬上限，
+超时如实报失败并退出码非零，而不是假装自己还在服务。
 
 ---
 
@@ -220,6 +258,12 @@ cargo fmt --all --check
 请求字段同时接受 snake_case（本项目契约）与 go-judge 的 camelCase（`cpuLimit`、
 `copyIn`、`procLimit`…），官方示例请求可以直接打进 `/run`。响应里 `status` 是 NSK 原始
 状态名，`verdict` 是 go-judge 兼容判定 —— 两者都保留，前者用于调试与证据追溯。
+
+`max_disk_bytes`（别名 `diskLimit`）是**工作区写入总量**上限：内核没有可移植的硬配额，
+由工作区看门狗反应式执行（超限杀树，判定来自 `disk_limit_hits` 证据 → `Disk Limit Exceeded`，
+超写量上界是"采样间隔 × 写入速率"）。未给出时沿用内核参考值 64 MiB —— 这是唯一一个
+"没要求也有隐形上限"的字段，写放大的程序要显式抬高，或同时抬高 `memory_limit_bytes`
+（写文件会占 cgroup 的 page cache，内存限额可能先于磁盘看门狗触发）。
 
 ### 错误响应
 
@@ -265,6 +309,7 @@ cargo fmt --all --check
 | `-b/--bind` | `NSK_BIND` | `127.0.0.1:5050` | 监听地址 |
 | `-t/--auth-token` | `NSK_AUTH_TOKEN` | 无 | Bearer 令牌；`/healthz` 除外 |
 | `-p/--parallelism` | `NSK_MAX_PARALLELISM` | `8` | 并发预算，超限 `429` |
+| `--workspace-base` | `NSK_WORKSPACE_BASE` | 内核默认（`<tmp>/nsk-workspaces`） | 沙箱工作区基准目录；实际工作区在 `<base>/nsk-workspaces/<id>` |
 | | `NSK_MAX_BODY_BYTES` | `32 MiB` | 请求体上限 |
 | | `NSK_MAX_OUTPUT_BYTES` | `8 MiB` | 单请求输出上限（超出被钳制并记录诊断） |
 | | `NSK_MAX_FILE_BYTES` | `64 MiB` | 单文件上限 |
@@ -340,6 +385,25 @@ create(spec) → 写 copyIn → start(id) → wait(id)〔轮询 CancelToken → 
 `compat_version_matches_the_kernel_workspace` 单测直接读内核清单断言两者一致：
 内核升级而常量没跟上时测试失败，而不是悄悄漂移。`/version` 的 `provider.version`
 上报的就是这个值。
+
+### P0-3 在真实主机上查出的内核缺陷（已在 `../erustcn` 修复）
+
+真实执行一跑起来就暴露了两个问题，都是内核侧的，服务层绕不过去：
+
+1. **沙箱进程从未进入自己的 cgroup。** `LinuxResources` 没有重写
+   `ProviderResources::attach`（trait 默认是空实现），于是 `memory.max` / `pids.max` /
+   `cpu.max` 全都写在**空组**上：限额不生效、`memory.current` 与 `pids.events` 恒为 0
+   （OOM / PID / 磁盘的 §7.4 证据永远缺失）、`cgroup.kill` 没有对象可杀。
+   内核自己的 `fork_bomb_hits_pid_limit` 把 `NonZeroExit` 也算通过，所以一直没被发现。
+2. **`spawn` 之后再 attach 仍然会输给 bubblewrap 的早期 fork。** 实测子进程 100%
+   落在父 cgroup 里（`cgroup.procs` 只有 bwrap 自己）。修法是让子进程在 **pre-exec
+   钩子**里把自己写进 `cgroup.procs`（`ProcessSpec::cgroup_procs`），`exec` 之前就
+   没有竞争窗口了；这个 open 必须在父进程完成，因为子进程此时已经套上了
+   `RLIMIT_NOFILE`（常为 64），并发下会 `EMFILE`。
+
+改完之后 `pids.current` / `memory.current` 才反映真实值，OOM / PID 超限 / 用量上报
+才成立 —— P0-3 的 10 个用例里有 6 个直接依赖这两处修复。服务层仍然只调用内核的公共
+API（没有把内核逻辑搬进服务层，也没有改内核的错误语义）。
 
 已知缺口（已记进 `to-do.md`）：
 

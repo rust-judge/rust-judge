@@ -22,6 +22,7 @@ nsk-judge = { path = "crates/nsk-judge" }
 nsk-core = { path = "../erustcn/crates/nsk-core" }
 nsk-runtime = { path = "../erustcn/crates/nsk-runtime" }
 nsk-provider = { path = "../erustcn/crates/nsk-provider" }
+nsk-provider-linux = { path = "../erustcn/crates/nsk-provider-linux" }
 nsk-workspace = { path = "../erustcn/crates/nsk-workspace" }
 
 axum = "0.8"

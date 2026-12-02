@@ -59,6 +59,12 @@ pub struct CmdRequest {
     /// CPU 速率，1000 = 1 核。
     #[serde(default, alias = "cpuRateLimit")]
     pub cpu_rate_limit_milli: Option<u32>,
+    /// 工作区写入总量上限，字节。
+    ///
+    /// 内核按工作区看门狗反应式执行（超限杀树，`DiskLimitExceeded`）；
+    /// 未给出时沿用内核参考值 64 MiB。
+    #[serde(default, alias = "diskLimit")]
+    pub max_disk_bytes: Option<u64>,
     /// 输出总量上限，字节。
     #[serde(default)]
     pub output_limit_bytes: Option<u64>,

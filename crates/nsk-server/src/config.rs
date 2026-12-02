@@ -1,6 +1,7 @@
 //! 服务配置：环境变量优先，命令行参数可覆盖关键项。
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use nsk_file_store::FileStoreConfig;
@@ -60,6 +61,11 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     /// 访问令牌；`None` 表示不鉴权（仅建议在 127.0.0.1 上使用）。
     pub auth_token: Option<String>,
+    /// 沙箱工作区的基准目录；`None` 用内核默认（`<tmp>/nsk-workspaces`）。
+    ///
+    /// 生产上指向一块专用磁盘（避免 /tmp 被写满），测试里指向临时目录，
+    /// 好让“执行结束没有残留工作区”这类断言有确定的观察对象。
+    pub workspace_base: Option<PathBuf>,
     /// 请求体字节上限。
     pub max_body_bytes: usize,
     /// 并发执行预算。
@@ -88,6 +94,7 @@ impl Default for ServerConfig {
             backend: BackendKind::default(),
             bind: "127.0.0.1:5050".parse().expect("static addr"),
             auth_token: None,
+            workspace_base: None,
             max_body_bytes: 32 * 1024 * 1024,
             max_parallelism: 8,
             max_output_bytes: 8 * 1024 * 1024,
@@ -117,6 +124,11 @@ impl ServerConfig {
             config.bind = value.parse().map_err(|_| {
                 ConfigError::new(format!("NSK_BIND is not a valid socket address: {value}"))
             })?;
+        }
+        if let Ok(value) = std::env::var("NSK_WORKSPACE_BASE") {
+            if !value.is_empty() {
+                config.workspace_base = Some(PathBuf::from(value));
+            }
         }
         if let Ok(value) = std::env::var("NSK_AUTH_TOKEN") {
             if !value.is_empty() {
@@ -179,6 +191,13 @@ impl ServerConfig {
                     self.bind = value.parse().map_err(|_| {
                         ConfigError::new(format!("--bind expects a socket address, got {value}"))
                     })?;
+                }
+                "--workspace-base" => {
+                    let value = next_value(args, &mut index, arg)?;
+                    if value.is_empty() {
+                        return Err(ConfigError::new("--workspace-base must not be empty"));
+                    }
+                    self.workspace_base = Some(PathBuf::from(value));
                 }
                 "--auth-token" | "-t" => {
                     let value = next_value(args, &mut index, arg)?;
@@ -267,13 +286,14 @@ OPTIONS:
     -b, --bind <ADDR>             监听地址，默认 127.0.0.1:5050
     -t, --auth-token <TOKEN>      Bearer 令牌鉴权
     -p, --parallelism <N>         并发执行预算，默认 8
+        --workspace-base <DIR>    沙箱工作区基准目录，默认 <tmp>/nsk-workspaces
         --allow-relax-unsupported 允许请求摘除本平台不支持的能力要求
         --verdict-mode <MODE>     extended（默认）或 go-judge
     -h, --help                    显示帮助
     -V, --version                 显示版本
 
 环境变量：
-    NSK_BACKEND, NSK_BIND, NSK_AUTH_TOKEN, NSK_MAX_BODY_BYTES, NSK_MAX_PARALLELISM,
+    NSK_BACKEND, NSK_BIND, NSK_AUTH_TOKEN, NSK_WORKSPACE_BASE, NSK_MAX_BODY_BYTES, NSK_MAX_PARALLELISM,
     NSK_MAX_OUTPUT_BYTES, NSK_MAX_FILE_BYTES, NSK_FILE_STORE_BYTES,
     NSK_FILE_TTL_SECS, NSK_REQUEST_TIMEOUT_SECS, NSK_ALLOW_RELAX_UNSUPPORTED,
     NSK_VERDICT_MODE, RUST_LOG

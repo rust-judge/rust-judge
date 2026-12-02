@@ -41,9 +41,12 @@ jobs:
         working-directory: rust-judge
         run: cargo fmt --all --check
 
+      # 带 linux-integration：让 tests/linux.rs 在 CI 上**编译并过 lint**。
+      # 真正的执行需要 bubblewrap + delegated cgroup v2，托管 runner 给不了，
+      # 那部分在 dev/linux-it/run.sh（--privileged --cgroupns=host）里跑。
       - name: Clippy
         working-directory: rust-judge
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --features linux-integration -- -D warnings
 
       - name: 全量测试
         working-directory: rust-judge

@@ -13,13 +13,15 @@
 | 阶段 | 目标 | 状态 |
 | --- | --- | --- |
 | M0 · 骨架 | 可编译、可测试的服务层骨架 + 文档 | `[x]` 已完成（2026-12-01） |
-| M1 · Phase 1 MVP | 接入真实内核，`/run` 能实际执行受限程序 | `[~]` P0-1/P0-2 已完成，P0-3/P0-4 待做 |
+| M1 · Phase 1 MVP | 接入真实内核，`/run` 能实际执行受限程序 | `[~]` P0-1/P0-2/P0-3 已完成，P0-4 待做 |
 | M2 · Phase 2 守门 | 指标、鉴权、限流、gRPC、编译运行编排 | `[ ]` |
 | M3 · Phase 3 交互 | WebSocket / 流式 / 多命令管道 | `[ ]` |
 
 > M0 用的是桩后端：协议、映射、文件缓存、并发、鉴权、错误码都已跑通，但**不执行真实程序**。
 > M1 的 `NskBackend` 已落地并跑通完整编排链路（成功 / 失败 / 取消，且都断言不残留工作区），
-> 但真实隔离执行仍待 Linux 主机上的 P0-3 验收。默认后端仍是 `mock`（见 P0-4）。
+> 真实隔离执行已在 Linux 主机（bubblewrap + cgroup v2，容器环境）上通过 P0-3 的 10 个用例验收：
+> 正常执行 / TLE / OOM / PID 超限 / 输出截断 / 磁盘超限 / 能力不足 422 / SIGTERM 取消 /
+> 符号链接逃逸。默认后端仍是 `mock`（默认值决策见 P0-4）。
 
 ---
 
@@ -112,16 +114,37 @@
 （`verdict::tests::maps_all_thirteen_statuses_in_both_modes`），
 `verdict::map_status` 与 `backend::nsk::map_status` 均无 `_ =>` 兜底分支。✅
 
-### P0-3 Linux 真实集成测试
+### P0-3 Linux 真实集成测试 — `[x]` 已完成（2026-12-02）
 
-- [ ] 在 delegated cgroup v2 + bubblewrap 主机上跑通：正常执行、TLE、OOM、PID 超限、
-      输出截断、磁盘超限
-- [ ] 验证「能力不足时返回 422 且不创建任何 sandbox」（用进程数/审计日志断言）
-- [ ] 验证取消：`kill -TERM` 服务后进程树被回收，无残留
-- [ ] 验证符号链接逃逸在真实文件系统上被拒绝
+- [x] 在 delegated cgroup v2 + bubblewrap 主机上跑通：正常执行、TLE、OOM、PID 超限、
+      输出截断、磁盘超限（`tests/linux.rs`，10 个用例，全部拉起真实的 `nsk-server` 进程）
+- [x] 验证「能力不足时返回 422 且不创建任何 sandbox」：把 provider 的 bwrap 指到不存在
+      的路径模拟"容器缺 launcher"，断言 `422` + `NSK3000`（预检拒绝而不是运行期 `NSK5001`）、
+      `<base>/nsk-workspaces` 下没有新目录、bwrap 进程数不变
+- [x] 验证取消：`kill -TERM` 服务后进程树被回收，无残留（用 `/proc` 里带唯一标记的
+      cmdline 断言进程真的消失了），工作区也一并回收
+- [x] 验证符号链接逃逸在真实文件系统上被拒绝：沙箱内 `ln -s /etc/passwd leak` 后
+      `copy_out: ["leak"]` → `File Error` + `NSK1301`，响应里不含宿主内容
 
-**完成定义**：`cargo test -p nsk-server --features linux-integration` 在目标主机全绿，
-且失败用例能给出可读诊断而不是超时。
+**完成定义**：`cargo test -p nsk-server --features linux-integration` 在目标主机全绿（10/10），
+且失败用例能给出可读诊断而不是超时。✅（连续 10 轮并行跑，0 抖动）
+
+**落地时的取舍**：
+
+- **测试环境用容器**：`dev/linux-it/`（`--privileged --cgroupns=host` + bubblewrap）。
+  cgroupns 必须是 host：容器私有 cgroup namespace 的根有进程，`cgroup.subtree_control`
+  写不进去（`EBUSY`），控制器根本没法启用。
+- **服务层新增两个配置/字段**：`NSK_WORKSPACE_BASE`（让"无残留"断言有确定观察对象）、
+  `max_disk_bytes` / `diskLimit`（设计稿 §159 的字段，之前缺，导致磁盘超限根本没法通过
+  HTTP 触发）。
+- **SIGTERM 真的取消**：新增服务级 `CancelToken`（`CancelToken::child_of` 派生），
+  信号先取消再排空；排空有 15s 硬上限。不做这一步，axum 的 graceful shutdown 会一直等
+  跑满 wall_time 的判题，系统管理器几十秒后 SIGKILL —— 那才是留孤儿进程树的路径。
+- **磁盘超限用例给 768 MiB 内存**：写文件会占 cgroup 的 page cache，默认 256 MiB 会被
+  dd 先撞成 OOM（`MemoryLimitExceeded`），测到的就不是看门狗了。这条坑写进了用例注释。
+- **查出的内核缺陷（已在 `../erustcn` 修）**：`LinuxResources` 没重写 `attach`
+  （沙箱进程从未进入 cgroup，限额与证据全失效）；改成 pre-exec 里自写 `cgroup.procs`
+  才消掉与 bwrap 早期 fork 的竞争。细节见 README「P0-3 在真实主机上查出的内核缺陷」。
 
 ### P0-4 后端选择机制
 
@@ -199,7 +222,8 @@
       单条约几 KB，短期可接受；生产前要么推动 NSK 提供 `release(id)`，
       要么把 `copyIn` 改到 `create` 之前（自建工作区根）
 - [ ] 补 `LICENSE` 文件（`Cargo.toml` 已声明 `MIT OR Apache-2.0`，但仓库里没有文本）
-- [ ] CI：`fmt --check` + `clippy -D warnings` + `test --workspace`（三平台 matrix）
+- [ ] CI：`fmt --check` + `clippy -D warnings` + `test --workspace`（三平台 matrix，
+      并把 `--features linux-integration` 放进 Linux job —— 容器参数见 `dev/linux-it/run.sh`）
 - [ ] `Dockerfile`：**不用** `--privileged`，按设计稿 §10.1 精确授予 cgroup / namespace 能力
 - [ ] OpenAPI 描述（Phase 1 验收项，目前 README 的手写表格只是临时替代）
 - [ ] `benches/`：`/run` 空载吞吐、缓存 `put/get` 吞吐

@@ -1,16 +1,20 @@
 //! 服务入口。
 
+use std::future::IntoFuture;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nsk_judge::backend::ExecutorBackend;
 use nsk_judge::mock::MockBackend;
-use nsk_server::backend::NskBackend;
+use nsk_server::backend::{NskBackend, NskBackendConfig};
 use nsk_server::config::BackendKind;
 use nsk_server::{router, AppState, ServerConfig};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+
+/// 关停时的排空硬上限：超过就放弃等待并如实报失败。
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -51,7 +55,7 @@ async fn main() -> ExitCode {
         );
     }
 
-    let backend = match build_backend(config.backend).await {
+    let backend = match build_backend(&config).await {
         Ok(backend) => backend,
         Err(message) => {
             tracing::error!("{message}");
@@ -86,7 +90,7 @@ async fn main() -> ExitCode {
         });
     }
 
-    let app = router(state);
+    let app = router(Arc::clone(&state));
 
     let listener = match TcpListener::bind(config.bind).await {
         Ok(listener) => listener,
@@ -104,10 +108,53 @@ async fn main() -> ExitCode {
         "nsk-server listening"
     );
 
-    match axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
+    // 信号 → 取消在途执行 → 停止接受新连接并排空。
+    //
+    // 三件事分开做是有原因的：取消必须发生在 axum 开始排空**之前**，
+    // 否则排空会一直等那些跑满 wall_time 的判题（分钟级），系统管理器
+    // 通常只给几十秒就会 SIGKILL——那才是真正留下孤儿进程树的路径。
+    let (signal_seen, signal_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_token = state.shutdown_token();
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        shutdown_token.cancel();
+        tracing::info!("cancelling in-flight executions before draining");
+        let _ = signal_seen.send(());
+        // 留一点时间让取消传播到内核，再让 axum 收口。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = stop_tx.send(());
+    });
+
+    let drain = async move {
+        let _ = stop_rx.await;
+    };
+    // axum 0.8 的 `WithGracefulShutdown` 只实现 `IntoFuture`，
+    // 要放进 select/timeout 得先显式转成 future。
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(drain)
+        .into_future();
+    tokio::pin!(server);
+
+    // 正常运行时**没有**超时；只有收到信号之后的排空阶段才有硬上限：
+    // 取消后的执行应当几毫秒内收尾，真拖过上限就放弃等待并如实报失败。
+    let outcome = tokio::select! {
+        result = &mut server => result,
+        _ = signal_rx => {
+            match tokio::time::timeout(SHUTDOWN_DRAIN, &mut server).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::error!(
+                        after_ms = SHUTDOWN_DRAIN.as_millis() as u64,
+                        "in-flight executions did not drain in time; exiting with possible leftovers"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(error = %err, "server error");
@@ -120,17 +167,23 @@ async fn main() -> ExitCode {
 ///
 /// 真实内核缺失时**启动失败**，不退回桩后端：静默降级会让人以为沙箱在跑，
 /// 而实际上代码是裸奔执行的（桩后端则根本不执行）。
-async fn build_backend(kind: BackendKind) -> Result<Arc<dyn ExecutorBackend>, String> {
-    match kind {
+async fn build_backend(config: &ServerConfig) -> Result<Arc<dyn ExecutorBackend>, String> {
+    match config.backend {
         BackendKind::Mock => Ok(Arc::new(MockBackend::all_available())),
-        BackendKind::Nsk => match NskBackend::new().await {
-            Ok(backend) => Ok(Arc::new(backend)),
-            Err(err) => Err(format!(
-                "failed to start the NSK backend: {err}. The kernel must be usable on this host \
-                 (Linux: delegated cgroup v2 + bubblewrap). Use NSK_BACKEND=mock only if you \
-                 really want scripted results without execution"
-            )),
-        },
+        BackendKind::Nsk => {
+            let kernel_config = NskBackendConfig {
+                workspace_base: config.workspace_base.clone(),
+                ..NskBackendConfig::default()
+            };
+            match NskBackend::from_config(kernel_config).await {
+                Ok(backend) => Ok(Arc::new(backend)),
+                Err(err) => Err(format!(
+                    "failed to start the NSK backend: {err}. The kernel must be usable on this host \
+                     (Linux: delegated cgroup v2 + bubblewrap). Use NSK_BACKEND=mock only if you \
+                     really want scripted results without execution"
+                )),
+            }
+        }
     }
 }
 
@@ -159,7 +212,8 @@ fn log_backend_summary(
     }
 }
 
-async fn shutdown_signal() {
+/// 等一个关停信号（SIGINT / SIGTERM）。
+async fn wait_for_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -184,7 +238,4 @@ async fn shutdown_signal() {
         _ = ctrl_c => tracing::info!("received SIGINT, shutting down"),
         _ = terminate => tracing::info!("received SIGTERM, shutting down"),
     }
-
-    // 给在途请求一点时间，但不无限等待。
-    tokio::time::sleep(Duration::from_millis(100)).await;
 }

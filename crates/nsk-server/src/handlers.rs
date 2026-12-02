@@ -68,6 +68,11 @@ pub async fn config(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
             "max_output_bytes": config.max_output_bytes,
             "max_file_bytes": config.max_file_bytes,
             "request_timeout_secs": config.request_timeout.as_secs(),
+            "workspace_base": config
+                .workspace_base
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<default>".to_string()),
             "allow_relax_unsupported": config.allow_relax_unsupported,
             "verdict_mode": match config.verdict_mode {
                 nsk_judge::verdict::VerdictMode::Extended => "extended",
