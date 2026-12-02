@@ -209,6 +209,13 @@ jobs:
             exit 1
           }
 
+      # 本 job 只用到 web/ 一个文件，稀疏检出即可，省掉整仓 clone。
+      - name: 检出 web/（前端页面）
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: web
+          sparse-checkout-cone-mode: true
+
       - name: 下载 x86_64 二进制
         uses: actions/download-artifact@v4
         with:
@@ -387,7 +394,7 @@ jobs:
       - name: 上传 web/index.html（强制覆盖）
         run: |
           set -euo pipefail
-          index=rust-judge/web/index.html
+          index=web/index.html
           [[ -f "$index" ]] || {
             echo "未找到 $index" >&2
             exit 1
