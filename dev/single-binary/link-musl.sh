@@ -10,6 +10,10 @@
 # libc; leaving both in produces duplicate `_start` symbols. We therefore drop
 # Rust's crt objects and the self-contained -L path, while keeping Rust's
 # compiler_builtins and libunwind.
+#
+# cc/rustc emit --fix-cortex-a53-843419 for aarch64 Linux targets. Zig's lld
+# supports it, but Zig 0.17's `zig cc` argument validator rejects it before the
+# flag reaches lld, so we strip it here to keep cross-builds working.
 set -euo pipefail
 
 : "${NSK_ZIG_TARGET:?NSK_ZIG_TARGET must be set, e.g. x86_64-linux-musl}"
@@ -25,6 +29,7 @@ for ((i = 1; i <= $#; i++)); do
   case "$arg" in
     */self-contained/crt*.o) continue ;;
     -nostartfiles | -nodefaultlibs) continue ;;
+    -Wl,--fix-cortex-a53-843419 | --fix-cortex-a53-843419) continue ;;
   esac
   if [[ "$arg" == "-L" && $((i + 1)) -le $# ]]; then
     j=$((i + 1))
