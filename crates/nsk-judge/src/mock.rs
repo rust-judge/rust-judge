@@ -51,8 +51,12 @@ impl MockBackend {
     pub fn all_available() -> Self {
         let mut caps = BTreeMap::new();
         for key in [
+            capability::ISOLATION_PROCESS,
             capability::ISOLATION_FILESYSTEM,
             capability::ISOLATION_NETWORK,
+            capability::ISOLATION_IPC,
+            capability::ISOLATION_UTS,
+            capability::SECURITY_NO_NEW_PRIVILEGES,
             capability::LIMIT_CPU_TIME,
             capability::LIMIT_MEMORY,
             capability::LIMIT_PROCESSES,

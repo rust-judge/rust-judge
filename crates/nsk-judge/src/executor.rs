@@ -121,6 +121,9 @@ impl Executor {
             .map_err(|_| JudgeError::BudgetExhausted)?;
 
         let mut spec = prepared.spec;
+        // 降级必须传导到内核策略：后端按这份清单摘除对应的要求域，
+        // 否则内核仍按全隔离 fail-closed，把显式降级变成 500。
+        spec.relaxed_capabilities = check.relaxed_keys;
         for (path, source) in &prepared.copy_in_sources {
             let bytes = match source {
                 CopyInSource::Inline(bytes) => bytes.clone(),
@@ -256,7 +259,7 @@ mod tests {
             allow_relax_unsupported: true,
             ..JudgeConfig::default()
         };
-        let exec = executor(backend, config);
+        let exec = executor(backend.clone(), config);
 
         let response = exec
             .run(request(
@@ -267,6 +270,10 @@ mod tests {
 
         assert_eq!(response.verdict, "Accepted");
         assert!(response.diagnostics.iter().any(|d| d.code == "NSK3001"));
+
+        // 降级必须传导给后端：spec 里带着被摘除的能力键。
+        let spec = backend.last_spec().expect("backend saw a spec");
+        assert_eq!(spec.relaxed_capabilities, vec![capability::LIMIT_MEMORY]);
     }
 
     #[tokio::test]

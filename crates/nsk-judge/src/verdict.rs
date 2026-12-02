@@ -211,6 +211,101 @@ mod tests {
         }
     }
 
+    /// P0-2 完成定义：13 个状态 × 2 种 verdict 口径逐个断言。
+    ///
+    /// 期望表是全量的——内核或映射新增/改动任何一个分支，这里都会失败；
+    /// `map_status` 本身没有 `_ =>` 兜底，新增状态会直接编译失败。
+    #[test]
+    fn maps_all_thirteen_statuses_in_both_modes() {
+        use Verdict::*;
+        // (状态, Extended 期望, GoJudgeCompat 期望, compat 是否折叠出诊断)
+        let table: [(SandboxStatus, Verdict, Verdict, bool); 13] = [
+            (SandboxStatus::Success, Accepted, Accepted, false),
+            (
+                SandboxStatus::NonZeroExit,
+                NonzeroExitStatus,
+                NonzeroExitStatus,
+                false,
+            ),
+            (
+                SandboxStatus::TimeLimitExceeded,
+                TimeLimitExceeded,
+                TimeLimitExceeded,
+                false,
+            ),
+            (
+                SandboxStatus::CpuLimitExceeded,
+                CpuLimitExceeded,
+                TimeLimitExceeded,
+                true,
+            ),
+            (
+                SandboxStatus::MemoryLimitExceeded,
+                MemoryLimitExceeded,
+                MemoryLimitExceeded,
+                false,
+            ),
+            (
+                SandboxStatus::ProcessLimitExceeded,
+                ProcessLimitExceeded,
+                InternalError,
+                true,
+            ),
+            (
+                SandboxStatus::OutputLimitExceeded,
+                OutputLimitExceeded,
+                OutputLimitExceeded,
+                false,
+            ),
+            (
+                SandboxStatus::DiskLimitExceeded,
+                DiskLimitExceeded,
+                OutputLimitExceeded,
+                true,
+            ),
+            (SandboxStatus::Cancelled, Cancelled, InternalError, true),
+            (
+                SandboxStatus::SpawnFailed,
+                InternalError,
+                InternalError,
+                false,
+            ),
+            (
+                SandboxStatus::IsolationFailed,
+                InternalError,
+                InternalError,
+                false,
+            ),
+            (
+                SandboxStatus::ResourceLimitUnavailable,
+                InternalError,
+                InternalError,
+                false,
+            ),
+            (
+                SandboxStatus::InternalError,
+                InternalError,
+                InternalError,
+                false,
+            ),
+        ];
+        assert_eq!(table.len(), 13, "内核 13 个状态一个都不能少");
+
+        for (status, extended, compat, folded) in table {
+            let mapped = map_status(status, VerdictMode::Extended);
+            assert_eq!(mapped.verdict, extended, "extended: {status:?}");
+
+            let mapped = map_status(status, VerdictMode::GoJudgeCompat);
+            assert_eq!(mapped.verdict, compat, "go-judge compat: {status:?}");
+            if folded {
+                assert!(
+                    mapped.diagnostics.iter().any(|d| d.code == "NSK3100"),
+                    "folded status {status:?} must carry a fold diagnostic"
+                );
+            }
+        }
+    }
+
     #[test]
     fn success_maps_to_accepted() {
         let mapped = map_status(SandboxStatus::Success, VerdictMode::Extended);

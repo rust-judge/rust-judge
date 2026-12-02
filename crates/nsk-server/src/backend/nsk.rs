@@ -85,6 +85,10 @@ const DIAG_LIMIT_CLAMPED: &str = "NSK1211";
 const DIAG_SIGNALLED: &str = "NSK1212";
 const DIAG_COPY_OUT_MISSING: &str = "NSK1301";
 const DIAG_CLEANUP_FAILED: &str = "NSK1500";
+/// `relax_unsupported` 传导：内核策略里被摘除的要求域。
+const DIAG_RELAX_STRIPPED: &str = "NSK1215";
+/// `relax_unsupported` 传导：无法识别的能力键（镜像漂移的信号）。
+const DIAG_RELAX_UNKNOWN: &str = "NSK1216";
 
 /// 后端配置。
 #[derive(Debug, Clone)]
@@ -394,12 +398,16 @@ struct Planned {
 
 /// 把服务层 `SandboxSpec` 映射成内核 spec。
 ///
-/// 两条语义差异在此一次说清：
+/// 两条语义差异在此一次说清（P0-2 已逐项与 `nsk-core` 核对）：
 ///
 /// - 服务层的 `None` 限额是「未要求」，内核字段却是必填 → 未要求时沿用
-///   `SandboxPolicy::minimal()` 的参考值（P0-2 会逐项复核这套默认值）；
+///   `SandboxPolicy::minimal()` 的参考值；内核侧本身可选的字段
+///   （`cpu_time` / `cpu_quota`）`None` 原样映射为「不限」；
 /// - 工作目录在内核侧是**宿主路径**（由 provider 映射进沙箱），
 ///   服务层给的是工作区内的相对路径 → 这里拼成工作区根下的绝对路径。
+///
+/// `spec.relaxed_capabilities` 非空时（`relax_unsupported` 生效），
+/// 对应的要求域会在 [`build_policy`] 里从内核策略中摘除。
 fn plan_request(
     spec: SandboxSpec,
     id: SandboxId,
@@ -417,6 +425,7 @@ fn plan_request(
         network,
         copy_in,
         copy_out,
+        relaxed_capabilities,
     } = spec;
 
     let mut diagnostics = Vec::new();
@@ -454,7 +463,14 @@ fn plan_request(
             .collect(),
     };
 
-    let policy = build_policy(&limits, &output, network, relax_isolation, &mut diagnostics);
+    let policy = build_policy(
+        &limits,
+        &output,
+        network,
+        &relaxed_capabilities,
+        relax_isolation,
+        &mut diagnostics,
+    );
 
     Ok(Planned {
         spec: CoreSpec {
@@ -471,10 +487,25 @@ fn plan_request(
 }
 
 /// 组装内核策略：隔离/安全取 fail-closed 默认值，限额逐项映射。
+///
+/// P0-2 逐项核对过的内核不变量（违反任意一条，内核会以
+/// `PolicyValidation` 拒绝，客户端看到的就从「钳制 + 诊断」退化成 500）：
+///
+/// - `0 < cpu_time <= wall_time`（`nsk-policy::validate`）；
+/// - `combined_limit_bytes >= max(max_stdout, max_stderr)`；
+/// - `resources.max_output_bytes >= output.combined_limit_bytes`；
+/// - `process.max_processes == resources.max_processes`；
+/// - `filesystem.isolate_root` / `deny_host_paths` 依赖 `isolate_filesystem`；
+/// - 所有限额取值都在 `nsk-core::validation` 的边界内（越界一律钳制 + `NSK1211`）。
+///
+/// `relaxed` 是能力预检在 `relax_unsupported` 下放行的能力键：
+/// 对应的要求域在这里从策略里摘除（P0-2 修复：不摘除的话内核仍按
+/// 全隔离 fail-closed，把一次显式降级变成 500）。
 fn build_policy(
     limits: &judge::ResourceLimits,
     output: &judge::OutputPolicy,
     network: judge::NetworkPolicy,
+    relaxed: &[&'static str],
     relax_isolation: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> CorePolicy {
@@ -484,13 +515,15 @@ fn build_policy(
         policy.resources.wall_time = clamp_wall_time(ns, diagnostics);
     }
     if let Some(ns) = limits.cpu_time_ns {
-        policy.resources.cpu_time = Some(Duration::from_nanos(ns));
+        // 内核要求 0 < cpu_time <= wall_time：越界钳制而不是被拒。
+        policy.resources.cpu_time =
+            Some(clamp_cpu_time(ns, policy.resources.wall_time, diagnostics));
     }
     // `None` = 未要求 CPU 速率：显式清掉 minimal 的 1 核默认值，
     // 否则跑多线程程序会被无声地限速。
     policy.resources.cpu_quota = limits
         .cpu_rate_limit_milli
-        .map(|milli| CpuQuota::new((f64::from(milli) / 1000.0).max(validation::MIN_CPU_CORES)));
+        .map(|milli| clamp_cpu_quota(milli, diagnostics));
     if let Some(bytes) = limits.memory_bytes {
         policy.resources.memory_bytes = clamp_memory(bytes, diagnostics);
     }
@@ -513,14 +546,48 @@ fn build_policy(
             validation::MAX_FILE_SIZE_BYTES,
         );
     }
-    policy.resources.max_output_bytes = output.combined_limit_bytes;
 
+    // 输出限额：`combined_limit_bytes` 由内核 supervisor 原生实施
+    // （OutputTracker 同时跟踪单流与合计），服务层不自行裁剪，
+    // 只负责把三个值钳进内核边界并保住两条不变量。
+    let max_stdout = clamp_output("max_stdout_bytes", output.max_stdout_bytes, diagnostics);
+    let max_stderr = clamp_output("max_stderr_bytes", output.max_stderr_bytes, diagnostics);
+    let combined_requested = clamp_output(
+        "combined_limit_bytes",
+        output.combined_limit_bytes,
+        diagnostics,
+    );
+    let combined = combined_requested.max(max_stdout).max(max_stderr);
+    if combined != combined_requested {
+        push_clamp_note(
+            diagnostics,
+            "combined_limit_bytes",
+            combined_requested,
+            combined,
+        );
+    }
     policy.output = CoreOutputPolicy {
-        max_stdout_bytes: output.max_stdout_bytes,
-        max_stderr_bytes: output.max_stderr_bytes,
-        combined_limit_bytes: output.combined_limit_bytes,
+        max_stdout_bytes: max_stdout,
+        max_stderr_bytes: max_stderr,
+        combined_limit_bytes: combined,
         terminate_on_limit: output.terminate_on_limit,
     };
+    // `limits.max_output_bytes` 是全局输出天花板：`None` 时与 combined 对齐，
+    // 显式给出时也必须 >= combined（内核校验的不变量）。
+    let max_output_requested = limits
+        .max_output_bytes
+        .map(|bytes| clamp_output("max_output_bytes", bytes, diagnostics))
+        .unwrap_or(combined);
+    policy.resources.max_output_bytes = max_output_requested.max(combined);
+    if policy.resources.max_output_bytes != max_output_requested {
+        push_clamp_note(
+            diagnostics,
+            "max_output_bytes",
+            max_output_requested,
+            policy.resources.max_output_bytes,
+        );
+    }
+
     policy.network = match network {
         judge::NetworkPolicy::Disabled => CoreNetworkPolicy::Disabled,
         judge::NetworkPolicy::Loopback => CoreNetworkPolicy::LoopbackOnly,
@@ -534,6 +601,8 @@ fn build_policy(
         kill_process_tree: true,
         allow_daemonize: false,
     };
+
+    strip_relaxed_requirements(&mut policy, relaxed, diagnostics);
 
     if relax_isolation {
         // 只有单测会走到这里（见 `with_relaxed_isolation_for_tests`）。
@@ -559,6 +628,84 @@ fn build_policy(
     policy
 }
 
+/// 把 `relax_unsupported` 放行的能力键落到内核策略上：摘除对应的要求域。
+///
+/// 每个键的摘除范围与内核 `nsk-policy` 的 fail-closed 检查一一对应；
+/// 无法摘除的限额（内核必填且零机制时必拒）保持原值，由内核自己裁决——
+/// 那仍然是 fail-closed，不是静默放行。
+fn strip_relaxed_requirements(
+    policy: &mut CorePolicy,
+    relaxed: &[&'static str],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut stripped: Vec<&'static str> = Vec::new();
+    for &key in relaxed {
+        match key {
+            capability::ISOLATION_PROCESS => {
+                policy.isolation.isolate_process = false;
+                stripped.push("isolation.process");
+            }
+            capability::ISOLATION_FILESYSTEM => {
+                policy.isolation.isolate_filesystem = false;
+                // 内核校验：isolate_root / deny_host_paths 都依赖文件系统
+                // 隔离，必须一起摘除，否则策略自身矛盾（POLICY_CONFLICT）。
+                policy.filesystem.isolate_root = false;
+                policy.filesystem.deny_host_paths = false;
+                stripped.push("isolation.filesystem");
+            }
+            capability::ISOLATION_NETWORK => {
+                policy.isolation.isolate_network = false;
+                stripped.push("isolation.network");
+            }
+            capability::ISOLATION_IPC => {
+                policy.isolation.isolate_ipc = false;
+                stripped.push("isolation.ipc");
+            }
+            capability::ISOLATION_UTS => {
+                policy.isolation.isolate_uts = false;
+                stripped.push("isolation.uts");
+            }
+            capability::SECURITY_NO_NEW_PRIVILEGES => {
+                policy.security.no_new_privileges = false;
+                stripped.push("security.no_new_privileges");
+            }
+            capability::LIMIT_CPU_TIME => {
+                // 内核侧本来就是 Option：摘除 = 不限。
+                policy.resources.cpu_time = None;
+                policy.resources.cpu_quota = None;
+                stripped.push("limits.cpu_time");
+            }
+            // memory / processes 在内核是必填且零机制时必拒（没有「不限」
+            // 的编码）；磁盘内核本来就降级为 advisory；输出由 supervisor
+            // 无条件实施；取消不涉及策略。这些键没有可摘除的域。
+            capability::LIMIT_MEMORY
+            | capability::LIMIT_PROCESSES
+            | capability::LIMIT_DISK
+            | capability::LIMIT_OUTPUT
+            | capability::LIFECYCLE_CANCEL => {}
+            other => diagnostics.push(
+                Diagnostic::new(
+                    DIAG_RELAX_UNKNOWN,
+                    format!("relaxed capability '{other}' has no kernel policy mapping; ignored"),
+                )
+                .with_detail(serde_json::json!({ "capability": other })),
+            ),
+        }
+    }
+    if !stripped.is_empty() {
+        diagnostics.push(
+            Diagnostic::new(
+                DIAG_RELAX_STRIPPED,
+                format!(
+                    "kernel policy requirements dropped under relax_unsupported: {}",
+                    stripped.join(", ")
+                ),
+            )
+            .with_detail(serde_json::json!({ "stripped": stripped })),
+        );
+    }
+}
+
 fn clamp_wall_time(ns: u64, diagnostics: &mut Vec<Diagnostic>) -> Duration {
     let requested = Duration::from_nanos(ns);
     let clamped = requested.clamp(validation::MIN_WALL_TIME, validation::MAX_WALL_TIME);
@@ -573,10 +720,47 @@ fn clamp_wall_time(ns: u64, diagnostics: &mut Vec<Diagnostic>) -> Duration {
     clamped
 }
 
+/// 内核不变量：`0 < cpu_time <= wall_time`。
+fn clamp_cpu_time(ns: u64, wall_time: Duration, diagnostics: &mut Vec<Diagnostic>) -> Duration {
+    let requested = Duration::from_nanos(ns);
+    let clamped = requested.clamp(Duration::from_nanos(1), wall_time);
+    if clamped != requested {
+        push_clamp_note(
+            diagnostics,
+            "cpu_time_ns",
+            ns,
+            clamped.as_nanos().min(u128::from(u64::MAX)) as u64,
+        );
+    }
+    clamped
+}
+
+fn clamp_cpu_quota(milli: u32, diagnostics: &mut Vec<Diagnostic>) -> CpuQuota {
+    let requested = f64::from(milli) / 1000.0;
+    let cores = requested.clamp(validation::MIN_CPU_CORES, validation::MAX_CPU_CORES);
+    if cores != requested {
+        push_clamp_note(
+            diagnostics,
+            "cpu_rate_limit_milli",
+            u64::from(milli),
+            (cores * 1000.0) as u64,
+        );
+    }
+    CpuQuota::new(cores)
+}
+
 fn clamp_memory(bytes: u64, diagnostics: &mut Vec<Diagnostic>) -> u64 {
     let clamped = bytes.clamp(validation::MIN_MEMORY_BYTES, validation::MAX_MEMORY_BYTES);
     if clamped != bytes {
         push_clamp_note(diagnostics, "memory_bytes", bytes, clamped);
+    }
+    clamped
+}
+
+fn clamp_output(field: &str, bytes: u64, diagnostics: &mut Vec<Diagnostic>) -> u64 {
+    let clamped = bytes.clamp(validation::MIN_OUTPUT_BYTES, validation::MAX_OUTPUT_BYTES);
+    if clamped != bytes {
+        push_clamp_note(diagnostics, field, bytes, clamped);
     }
     clamped
 }
@@ -789,6 +973,12 @@ fn build_outcome(
 
 /// 内核状态 → 镜像状态。13 个变体逐个列出，**不用 `_ =>` 兜底**：
 /// 内核新增状态时这里必须编译失败，而不是悄悄折叠。
+///
+/// P0-2 收口结论：这个函数留在 `nsk-server` 而不是放进 `nsk-judge`——
+/// 镜像层的全部意义就是让 `nsk-judge` 不依赖 `nsk-core`，把映射函数挪过去
+/// 会迫使编排层引入内核依赖，方向反了。漂移守门由三件套承担：
+/// 无 `_ =>` 的穷尽 match（编译期）、`maps_every_kernel_status`（变体逐个断言）、
+/// `mirror_status_matches_the_kernel`（序列化名称与 `is_kernel_failure` 逐变体对齐）。
 fn map_status(status: CoreStatus) -> SandboxStatus {
     match status {
         CoreStatus::Success => SandboxStatus::Success,
@@ -877,12 +1067,28 @@ fn map_capabilities(core: &nsk_core::capability::PlatformCapabilities) -> Platfo
     let mut caps = BTreeMap::new();
 
     caps.insert(
+        capability::ISOLATION_PROCESS.to_string(),
+        map_capability_status(isolation.pid_namespace),
+    );
+    caps.insert(
         capability::ISOLATION_FILESYSTEM.to_string(),
         combine_status(&[isolation.filesystem_isolation, isolation.mount_namespace]),
     );
     caps.insert(
         capability::ISOLATION_NETWORK.to_string(),
         combine_status(&[isolation.network_isolation, isolation.network_namespace]),
+    );
+    caps.insert(
+        capability::ISOLATION_IPC.to_string(),
+        map_capability_status(isolation.ipc_namespace),
+    );
+    caps.insert(
+        capability::ISOLATION_UTS.to_string(),
+        map_capability_status(isolation.uts_namespace),
+    );
+    caps.insert(
+        capability::SECURITY_NO_NEW_PRIVILEGES.to_string(),
+        map_capability_status(core.security.no_new_privileges),
     );
     caps.insert(
         capability::LIMIT_CPU_TIME.to_string(),
@@ -1143,52 +1349,151 @@ mod tests {
             network: judge::NetworkPolicy::Disabled,
             copy_in: BTreeMap::from([("a/b.txt".to_string(), b"x".to_vec())]),
             copy_out: vec!["stdout".to_string(), "a/b.txt".to_string()],
+            relaxed_capabilities: Vec::new(),
         }
     }
 
+    /// 内核 13 个状态 ↔ 镜像 13 个状态的全量对照表，多个测试共用。
+    const STATUS_PAIRS: [(CoreStatus, SandboxStatus); 13] = [
+        (CoreStatus::Success, SandboxStatus::Success),
+        (CoreStatus::NonZeroExit, SandboxStatus::NonZeroExit),
+        (
+            CoreStatus::TimeLimitExceeded,
+            SandboxStatus::TimeLimitExceeded,
+        ),
+        (
+            CoreStatus::CpuLimitExceeded,
+            SandboxStatus::CpuLimitExceeded,
+        ),
+        (
+            CoreStatus::MemoryLimitExceeded,
+            SandboxStatus::MemoryLimitExceeded,
+        ),
+        (
+            CoreStatus::ProcessLimitExceeded,
+            SandboxStatus::ProcessLimitExceeded,
+        ),
+        (
+            CoreStatus::OutputLimitExceeded,
+            SandboxStatus::OutputLimitExceeded,
+        ),
+        (
+            CoreStatus::DiskLimitExceeded,
+            SandboxStatus::DiskLimitExceeded,
+        ),
+        (CoreStatus::Cancelled, SandboxStatus::Cancelled),
+        (CoreStatus::SpawnFailed, SandboxStatus::SpawnFailed),
+        (CoreStatus::IsolationFailed, SandboxStatus::IsolationFailed),
+        (
+            CoreStatus::ResourceLimitUnavailable,
+            SandboxStatus::ResourceLimitUnavailable,
+        ),
+        (CoreStatus::InternalError, SandboxStatus::InternalError),
+    ];
+
     #[test]
     fn maps_every_kernel_status() {
-        let pairs = [
-            (CoreStatus::Success, SandboxStatus::Success),
-            (CoreStatus::NonZeroExit, SandboxStatus::NonZeroExit),
-            (
-                CoreStatus::TimeLimitExceeded,
-                SandboxStatus::TimeLimitExceeded,
-            ),
-            (
-                CoreStatus::CpuLimitExceeded,
-                SandboxStatus::CpuLimitExceeded,
-            ),
-            (
-                CoreStatus::MemoryLimitExceeded,
-                SandboxStatus::MemoryLimitExceeded,
-            ),
-            (
-                CoreStatus::ProcessLimitExceeded,
-                SandboxStatus::ProcessLimitExceeded,
-            ),
-            (
-                CoreStatus::OutputLimitExceeded,
-                SandboxStatus::OutputLimitExceeded,
-            ),
-            (
-                CoreStatus::DiskLimitExceeded,
-                SandboxStatus::DiskLimitExceeded,
-            ),
-            (CoreStatus::Cancelled, SandboxStatus::Cancelled),
-            (CoreStatus::SpawnFailed, SandboxStatus::SpawnFailed),
-            (CoreStatus::IsolationFailed, SandboxStatus::IsolationFailed),
-            (
-                CoreStatus::ResourceLimitUnavailable,
-                SandboxStatus::ResourceLimitUnavailable,
-            ),
-            (CoreStatus::InternalError, SandboxStatus::InternalError),
-        ];
         // 内核 13 个变体必须一个不漏地出现在断言表里。
-        assert_eq!(pairs.len(), 13);
-        for (kernel, expected) in pairs {
+        assert_eq!(STATUS_PAIRS.len(), 13);
+        for (kernel, expected) in STATUS_PAIRS {
             assert_eq!(map_status(kernel), expected, "status {kernel:?}");
         }
+    }
+
+    /// 镜像与内核不允许语义漂移：序列化名称（客户端可见的 `status` 字符串）
+    /// 与 `is_kernel_failure` 分类必须逐变体一致。
+    #[test]
+    fn mirror_status_matches_the_kernel() {
+        for (kernel, mirror) in STATUS_PAIRS {
+            let kernel_name = serde_json::to_string(&kernel).expect("kernel status serializes");
+            assert_eq!(
+                kernel_name,
+                format!("\"{}\"", mirror.as_str()),
+                "serialized name drift on {kernel:?}"
+            );
+            assert_eq!(
+                kernel.is_kernel_failure(),
+                mirror.is_kernel_failure(),
+                "failure classification drift on {kernel:?}"
+            );
+        }
+    }
+
+    /// `nsk-judge::types::bounds` 是 `nsk-core::validation` 的镜像常量，
+    /// 取值必须逐字节一致（漂移会让客户端收到 500 而不是 400）。
+    #[test]
+    fn kernel_bounds_match_the_mirror() {
+        assert_eq!(judge::bounds::MAX_ARGS, validation::MAX_ARGS);
+        assert_eq!(judge::bounds::MAX_ARG_LEN, validation::MAX_ARG_LEN);
+        assert_eq!(judge::bounds::MAX_ENV_COUNT, validation::MAX_ENV_COUNT);
+        assert_eq!(judge::bounds::MAX_ENV_KEY_LEN, validation::MAX_ENV_KEY_LEN);
+        assert_eq!(
+            judge::bounds::MAX_ENV_VALUE_LEN,
+            validation::MAX_ENV_VALUE_LEN
+        );
+        for key in ["PATH", "_A1", "1A", "A-B", "A B", ""] {
+            assert_eq!(
+                judge::bounds::is_valid_env_key(key),
+                validation::is_valid_env_key(key),
+                "env key rule drift on {key:?}"
+            );
+        }
+    }
+
+    /// `NSK_COMPAT_VERSION` 必须等于内核工作区的真实版本（设计稿 §13-7
+    /// 的版本口径）：内核升级而这里没跟上时，这个测试会失败。
+    #[test]
+    fn compat_version_matches_the_kernel_workspace() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
+        let root_manifest =
+            std::fs::read_to_string(workspace_root.join("Cargo.toml")).expect("workspace manifest");
+        // workspace 根用 path 依赖指向内核检出，从那里找到内核的位置。
+        let dep_line = root_manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("nsk-core"))
+            .expect("nsk-core dependency in workspace manifest");
+        let dep_path = dep_line
+            .split("path = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("nsk-core path");
+        let core_dir = workspace_root.join(dep_path);
+        let core_manifest =
+            std::fs::read_to_string(core_dir.join("Cargo.toml")).expect("nsk-core manifest");
+
+        let version = if core_manifest.contains("version.workspace") {
+            // nsk-core 用 version.workspace = true：版本在内核工作区根部。
+            let kernel_ws = std::fs::read_to_string(core_dir.join("../../Cargo.toml"))
+                .expect("kernel workspace manifest");
+            manifest_section_version(&kernel_ws, "[workspace.package]")
+        } else {
+            manifest_section_version(&core_manifest, "[package]")
+        };
+        assert_eq!(
+            version.as_deref(),
+            Some(NSK_COMPAT_VERSION),
+            "NSK_COMPAT_VERSION is stale; bump it after re-checking the mapping"
+        );
+    }
+
+    /// 从 Cargo 清单的某个 section 里读 `version = "..."`。
+    fn manifest_section_version(manifest: &str, section: &str) -> Option<String> {
+        let mut in_section = false;
+        for line in manifest.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_section = line == section;
+                continue;
+            }
+            if in_section && line.starts_with("version") {
+                return line.split('"').nth(1).map(str::to_string);
+            }
+        }
+        None
     }
 
     #[test]
@@ -1256,6 +1561,9 @@ mod tests {
                 network_isolation: CapabilityStatus::Unsupported,
                 mount_namespace: CapabilityStatus::Available,
                 network_namespace: CapabilityStatus::PermissionDenied,
+                pid_namespace: CapabilityStatus::Available,
+                ipc_namespace: CapabilityStatus::Unsupported,
+                uts_namespace: CapabilityStatus::Available,
                 launcher: ToolInfo::default(),
                 ..IsolationCapabilities::default()
             },
@@ -1274,7 +1582,10 @@ mod tests {
                 disk_watchdog: CapabilityStatus::Available,
                 ..ResourceCapabilities::default()
             },
-            security: SecurityCapabilities::default(),
+            security: SecurityCapabilities {
+                no_new_privileges: CapabilityStatus::Available,
+                ..SecurityCapabilities::default()
+            },
             diagnostics: Vec::new(),
         }
     }
@@ -1285,6 +1596,10 @@ mod tests {
         assert_eq!(mapped.platform, "linux");
         assert_eq!(mapped.provider, "nsk-linux");
         assert_eq!(
+            mapped.state(capability::ISOLATION_PROCESS),
+            CapabilityState::Available
+        );
+        assert_eq!(
             mapped.state(capability::ISOLATION_FILESYSTEM),
             CapabilityState::Available
         );
@@ -1293,6 +1608,18 @@ mod tests {
         assert_eq!(
             mapped.state(capability::ISOLATION_NETWORK),
             CapabilityState::Failed
+        );
+        assert_eq!(
+            mapped.state(capability::ISOLATION_IPC),
+            CapabilityState::Unsupported
+        );
+        assert_eq!(
+            mapped.state(capability::ISOLATION_UTS),
+            CapabilityState::Available
+        );
+        assert_eq!(
+            mapped.state(capability::SECURITY_NO_NEW_PRIVILEGES),
+            CapabilityState::Available
         );
         assert_eq!(
             mapped.state(capability::LIMIT_MEMORY),
@@ -1318,14 +1645,19 @@ mod tests {
         let caps = CoreCapabilities::unimplemented(Platform::Windows, "provider pending");
         let mapped = map_capabilities(&caps);
         assert_eq!(mapped.platform, "windows");
-        assert_eq!(
-            mapped.state(capability::ISOLATION_FILESYSTEM),
-            CapabilityState::Unsupported
-        );
-        assert_eq!(
-            mapped.state(capability::ISOLATION_NETWORK),
-            CapabilityState::Unsupported
-        );
+        for key in [
+            capability::ISOLATION_PROCESS,
+            capability::ISOLATION_FILESYSTEM,
+            capability::ISOLATION_NETWORK,
+            capability::ISOLATION_IPC,
+            capability::ISOLATION_UTS,
+        ] {
+            assert_eq!(
+                mapped.state(key),
+                CapabilityState::Unsupported,
+                "capability {key}"
+            );
+        }
     }
 
     #[test]
@@ -1428,6 +1760,169 @@ mod tests {
             .iter()
             .all(|d| d.code == DIAG_LIMIT_CLAMPED));
         assert_eq!(planned.diagnostics.len(), 3);
+    }
+
+    /// 内核不变量 `0 < cpu_time <= wall_time`：越界钳制 + 诊断，而不是
+    /// 放行进内核换一个 `PolicyValidation`（500）。
+    #[test]
+    fn clamps_cpu_time_into_the_wall_time_window() {
+        let mut spec = sample_spec();
+        spec.limits.wall_time_ns = Some(2_000_000_000); // 2s
+        spec.limits.cpu_time_ns = Some(10_000_000_000); // 10s > wall
+        let planned =
+            plan_request(spec, SandboxId::new(), &workspace_root(), false).expect("mapping");
+        assert_eq!(
+            planned.spec.policy.resources.cpu_time,
+            Some(Duration::from_secs(2))
+        );
+        assert!(planned
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DIAG_LIMIT_CLAMPED && d.message.contains("cpu_time_ns")));
+
+        // 0 也是非法值（内核要求 > 0）。
+        let mut spec = sample_spec();
+        spec.limits.cpu_time_ns = Some(0);
+        let planned =
+            plan_request(spec, SandboxId::new(), &workspace_root(), false).expect("mapping");
+        assert_eq!(
+            planned.spec.policy.resources.cpu_time,
+            Some(Duration::from_nanos(1))
+        );
+    }
+
+    /// CPU 速率两端都钳到内核边界（0.05 ..= 1024 核）。
+    #[test]
+    fn clamps_cpu_quota_to_kernel_bounds() {
+        let mut spec = sample_spec();
+        spec.limits.cpu_rate_limit_milli = Some(2_000_000); // 2000 核
+        let planned =
+            plan_request(spec, SandboxId::new(), &workspace_root(), false).expect("mapping");
+        assert_eq!(
+            planned.spec.policy.resources.cpu_quota.map(|q| q.cores),
+            Some(validation::MAX_CPU_CORES)
+        );
+
+        let mut spec = sample_spec();
+        spec.limits.cpu_rate_limit_milli = Some(10); // 0.01 核
+        let planned =
+            plan_request(spec, SandboxId::new(), &workspace_root(), false).expect("mapping");
+        assert_eq!(
+            planned.spec.policy.resources.cpu_quota.map(|q| q.cores),
+            Some(validation::MIN_CPU_CORES)
+        );
+        assert!(planned
+            .diagnostics
+            .iter()
+            .all(|d| d.code == DIAG_LIMIT_CLAMPED));
+    }
+
+    /// 输出三值钳进内核边界，且两条不变量始终成立：
+    /// `combined >= max(stdout, stderr)`、`resources.max_output >= combined`。
+    #[test]
+    fn clamps_output_limits_and_keeps_kernel_invariants() {
+        let mut spec = sample_spec();
+        spec.output = OutputPolicy {
+            max_stdout_bytes: 100, // < MIN_OUTPUT_BYTES
+            max_stderr_bytes: 4096,
+            combined_limit_bytes: 50, // < 单流上限
+            terminate_on_limit: true,
+        };
+        spec.limits.max_output_bytes = Some(10); // < combined
+        let planned =
+            plan_request(spec, SandboxId::new(), &workspace_root(), false).expect("mapping");
+        let policy = &planned.spec.policy;
+        assert_eq!(policy.output.max_stdout_bytes, validation::MIN_OUTPUT_BYTES);
+        assert_eq!(policy.output.max_stderr_bytes, 4096);
+        assert_eq!(
+            policy.output.combined_limit_bytes,
+            policy
+                .output
+                .max_stdout_bytes
+                .max(policy.output.max_stderr_bytes)
+        );
+        assert!(policy.resources.max_output_bytes >= policy.output.combined_limit_bytes);
+        assert!(planned
+            .diagnostics
+            .iter()
+            .all(|d| d.code == DIAG_LIMIT_CLAMPED));
+
+        // 显式给出的 max_output_bytes 在合法时被尊重，而不是被 combined 覆盖。
+        let mut spec = sample_spec();
+        spec.limits.max_output_bytes = Some(64 * 1024);
+        let planned =
+            plan_request(spec, SandboxId::new(), &workspace_root(), false).expect("mapping");
+        assert_eq!(planned.spec.policy.resources.max_output_bytes, 64 * 1024);
+        assert!(planned.diagnostics.is_empty());
+    }
+
+    /// P0-2 修复的核心理由：relax 放行的能力必须落到内核策略上，
+    /// 否则内核按全隔离 fail-closed，把显式降级变成 500。
+    #[test]
+    fn relaxed_capabilities_strip_the_matching_policy_domains() {
+        let mut spec = sample_spec();
+        spec.relaxed_capabilities = vec![
+            capability::ISOLATION_PROCESS,
+            capability::ISOLATION_FILESYSTEM,
+            capability::ISOLATION_NETWORK,
+            capability::ISOLATION_IPC,
+            capability::ISOLATION_UTS,
+            capability::SECURITY_NO_NEW_PRIVILEGES,
+            capability::LIMIT_CPU_TIME,
+        ];
+        let planned =
+            plan_request(spec, SandboxId::new(), &workspace_root(), false).expect("mapping");
+        let policy = &planned.spec.policy;
+
+        assert!(!policy.isolation.isolate_process);
+        assert!(!policy.isolation.isolate_filesystem);
+        assert!(!policy.isolation.isolate_network);
+        assert!(!policy.isolation.isolate_ipc);
+        assert!(!policy.isolation.isolate_uts);
+        assert!(!policy.security.no_new_privileges);
+        // 内核校验：isolate_root / deny_host_paths 依赖文件系统隔离，一起摘除。
+        assert!(!policy.filesystem.isolate_root);
+        assert!(!policy.filesystem.deny_host_paths);
+        // limits.cpu_time 的摘除 = 内核侧 Option 归 None（不限）。
+        assert_eq!(policy.resources.cpu_time, None);
+        assert_eq!(policy.resources.cpu_quota, None);
+
+        let note = planned
+            .diagnostics
+            .iter()
+            .find(|d| d.code == DIAG_RELAX_STRIPPED)
+            .expect("strip diagnostic");
+        assert!(note.message.contains("isolation.filesystem"));
+        assert!(note.message.contains("security.no_new_privileges"));
+    }
+
+    /// 没有可摘除域的限额键保持原值（内核自己 fail-closed 裁决），
+    /// 未知键产出诊断而不是被静默吞掉。
+    #[test]
+    fn relax_keeps_unstrippable_limits_and_flags_unknown_keys() {
+        let mut spec = sample_spec();
+        spec.relaxed_capabilities = vec![
+            capability::LIMIT_MEMORY,
+            capability::LIMIT_PROCESSES,
+            capability::LIMIT_DISK,
+            "isolation.from_the_future",
+        ];
+        let planned =
+            plan_request(spec, SandboxId::new(), &workspace_root(), false).expect("mapping");
+        let policy = &planned.spec.policy;
+
+        // 值原样保留：内核没有任何机制时仍会 fail-closed，这才是诚实的。
+        assert_eq!(policy.resources.memory_bytes, 256 * 1024 * 1024);
+        assert_eq!(policy.resources.max_processes, 8);
+        assert!(planned
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DIAG_RELAX_UNKNOWN));
+        // 没有域被摘除，就不该有 NSK1215。
+        assert!(!planned
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DIAG_RELAX_STRIPPED));
     }
 
     #[test]
@@ -1810,5 +2305,77 @@ mod tests {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(err) => panic!("cannot inspect {}: {err}", workspaces.display()),
         }
+    }
+
+    /// P0-2 的 relax 传导全链路：mock provider 什么隔离都没有，
+    /// `relax_unsupported` 放行的降级必须落到内核策略上并真的执行，
+    /// 而不是被内核按「全隔离」拒成 500（修复前的行为）。
+    ///
+    /// 走的是**生产装配**（`with_provider`，非 test-only relax 档）+
+    /// 真实编排器：DTO → 预检 → relax 传导 → 内核策略 → 执行。
+    #[tokio::test]
+    async fn relaxed_requests_execute_instead_of_failing_closed_in_the_kernel() {
+        let base = std::env::temp_dir().join(format!("nsk-judge-e2e-relax-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let backend = NskBackend::with_provider(
+            nsk_provider::create_mock_provider(),
+            NskBackendConfig {
+                workspace_base: Some(base.clone()),
+                ..NskBackendConfig::default()
+            },
+        )
+        .await
+        .expect("backend with mock provider");
+
+        let executor = nsk_judge::Executor::new(
+            Arc::new(backend),
+            Arc::new(nsk_file_store::FileStore::new(
+                nsk_file_store::FileStoreConfig::default(),
+            )),
+            nsk_judge::JudgeConfig {
+                allow_relax_unsupported: true,
+                ..nsk_judge::JudgeConfig::default()
+            },
+        );
+
+        // 不 relax：能力预检 fail-closed（422 / NSK3000），不会触碰内核。
+        let strict: nsk_judge::dto::RunRequest = serde_json::from_str(
+            r#"{"cmd": [{"args": ["/bin/echo", "hi"], "copy_out": ["stdout"]}]}"#,
+        )
+        .expect("request");
+        let err = executor.run(strict).await.expect_err("must refuse");
+        assert_eq!(err.code(), "NSK3000");
+
+        // relax：每一项降级都有诊断，且程序真的执行了。
+        let relaxed: nsk_judge::dto::RunRequest = serde_json::from_str(
+            r#"{"cmd": [{"args": ["/bin/echo", "relaxed"], "copy_out": ["stdout"]}], "relax_unsupported": true}"#,
+        )
+        .expect("request");
+        let response = executor
+            .run(relaxed)
+            .await
+            .expect("a relaxed run must execute, not fail closed in the kernel");
+
+        assert_eq!(response.verdict, "Accepted");
+        assert_eq!(
+            response.files.get("stdout").map(String::as_str),
+            Some("relaxed\n")
+        );
+        // 服务层预检的降级诊断 + 后端策略摘除的诊断，一条都不能少。
+        assert!(response.diagnostics.iter().any(|d| d.code == "NSK3001"));
+        assert!(response
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DIAG_RELAX_STRIPPED));
+
+        // 降级执行同样要回收工作区。
+        let leftovers = leftover_entries(&base);
+        assert!(
+            leftovers.is_empty(),
+            "workspace should be reclaimed after a relaxed run, found {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

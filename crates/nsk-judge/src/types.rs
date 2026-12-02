@@ -83,6 +83,17 @@ impl SandboxStatus {
 ///
 /// 全部为 `Option`：`None` 表示“未要求”，不是“无限”。
 /// 内核只对显式要求的限额负责，未要求时行为由内核默认策略决定。
+///
+/// P0-2 已逐项与内核对齐（`nsk-core::policy::ResourceLimits`）：
+///
+/// - 内核侧**必填**的字段（`wall_time` / `memory_bytes` / `max_processes` /
+///   `max_file_size_bytes` / `max_output_bytes`）：`None` 时由后端沿用
+///   `SandboxPolicy::minimal()` 的参考值，并受内核边界钳制；
+/// - 内核侧**可选**的字段（`cpu_time` / `cpu_quota`）：`None` 原样映射为
+///   “不限”，绝不套用 minimal 的默认值（否则多线程程序会被无声限速）；
+/// - 请求值越出内核边界（`nsk-core::validation`）时钳制并记 `NSK1211`，
+///   另有两条内核不变量由后端保证：`cpu_time <= wall_time`、
+///   `resources.max_output_bytes >= output.combined_limit_bytes`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResourceLimits {
     /// CPU 时间预算，纳秒。
@@ -105,6 +116,12 @@ pub struct ResourceLimits {
 ///
 /// 输出是**有界 retained 前缀**，不是流：超限后的字节直接丢弃，
 /// 不会因为客户端读得慢而反压子进程。
+///
+/// `combined_limit_bytes` 由内核原生实施（P0-2 已核对）：supervisor 的
+/// `OutputTracker` 同时跟踪单流与合计字节数，触顶即通过 watch 通道上报，
+/// 服务层不需要自行裁剪。唯一要维护的不变量是
+/// `combined >= max(stdout, stderr)` 且 `resources.max_output_bytes >= combined`，
+/// 映射层与后端钳制时必须保住它（否则内核 normalize 会悄悄改写我们的值）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputPolicy {
     /// stdout 保留上限。
@@ -175,6 +192,14 @@ pub struct SandboxSpec {
     /// 后端把读到的内容放进 [`SandboxOutcome::files`]，键与这里一致；
     /// 读不到的路径不放入 map，由服务层判定为 `File Error`。
     pub copy_out: Vec<String>,
+    /// 能力预检在 `relax_unsupported` 下放行的能力键（见 [`capability`]）。
+    ///
+    /// 空列表 = 全量要求（生产默认）。非空时后端**必须**在内核策略里摘除
+    /// 对应的要求域（例如 `isolation.network` → 不再请求网络隔离），否则
+    /// 内核会以 `CapabilityInsufficient` 拒绝，把一次显式降级变成 500。
+    /// 每一项降级在服务层（`NSK3001`）与后端（`NSK1215`）各留一条诊断，
+    /// 绝不静默。
+    pub relaxed_capabilities: Vec<&'static str>,
 }
 
 /// 诊断信息。是 fail-closed 与降级行为的证据，映射时不得丢弃。
@@ -268,11 +293,23 @@ impl CapabilityState {
 ///
 /// 这些键与 NSK `PlatformCapabilities` 的键对齐；接入真实内核时由
 /// backend 直接上报，服务层只做查询与 fail-closed 判定。
+///
+/// 隔离域（5 个）与 `security.no_new_privileges` 是后端为**每一次**执行
+/// 都会向内核请求的硬要求（fail-closed），因此全部进入能力预检；
+/// 其余键按请求内容按需加入。
 pub mod capability {
+    /// 进程隔离（pid namespace 等）。
+    pub const ISOLATION_PROCESS: &str = "isolation.process";
     /// 文件系统隔离（copyIn / copyOut 的前提）。
     pub const ISOLATION_FILESYSTEM: &str = "isolation.filesystem";
     /// 网络隔离（默认要求禁用网络）。
     pub const ISOLATION_NETWORK: &str = "isolation.network";
+    /// IPC 隔离。
+    pub const ISOLATION_IPC: &str = "isolation.ipc";
+    /// UTS 隔离（hostname 等）。
+    pub const ISOLATION_UTS: &str = "isolation.uts";
+    /// 以 `no_new_privileges` 启动子进程。
+    pub const SECURITY_NO_NEW_PRIVILEGES: &str = "security.no_new_privileges";
     /// CPU 时间限额。
     pub const LIMIT_CPU_TIME: &str = "limits.cpu_time";
     /// 内存限额。
@@ -285,6 +322,39 @@ pub mod capability {
     pub const LIMIT_OUTPUT: &str = "limits.output";
     /// 取消执行。
     pub const LIFECYCLE_CANCEL: &str = "lifecycle.cancel";
+}
+
+/// 请求结构边界。是 `nsk-core::validation` 的**镜像常量**：
+/// 服务层用它们在映射阶段就把畸形输入拒成 `400`，而不是放行进内核
+/// 换一个 `500`。取值必须与服务端内核逐字节一致——
+/// `nsk-server` 的 `kernel_bounds_match_the_mirror` 单测直接对着
+/// `nsk-core::validation` 断言，漂移会编译期可见地失败。
+pub mod bounds {
+    /// 最大参数个数（不含可执行文件本身）。
+    pub const MAX_ARGS: usize = 4096;
+    /// 单个参数最大长度（字节）。
+    pub const MAX_ARG_LEN: usize = 64 * 1024;
+    /// 环境变量白名单最大条数。
+    pub const MAX_ENV_COUNT: usize = 128;
+    /// 环境变量键最大长度。
+    pub const MAX_ENV_KEY_LEN: usize = 256;
+    /// 环境变量值最大长度（字节）。
+    pub const MAX_ENV_VALUE_LEN: usize = 16 * 1024;
+
+    /// 环境变量键的字符集：`[A-Za-z_][A-Za-z0-9_]*`（与内核同一规则）。
+    pub fn is_valid_env_key(key: &str) -> bool {
+        if key.is_empty() || key.len() > MAX_ENV_KEY_LEN {
+            return false;
+        }
+        let mut chars = key.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return false;
+        }
+        chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
 }
 
 /// 平台能力快照。
@@ -326,13 +396,16 @@ impl PlatformCapabilities {
     /// - `relax == true`：摘除不可用要求，并为每一项产出降级诊断。
     ///
     /// 注意：即使允许降级，也**不得**静默降级 —— 每一项降级都必须是
-    /// 响应 diagnostics 里的一条记录。
+    /// 响应 diagnostics 里的一条记录；被摘除的键同时放进
+    /// [`CapabilityCheck::relaxed_keys`]，由编排层写进
+    /// [`SandboxSpec::relaxed_capabilities`] 传导给后端。
     pub fn check(
         &self,
         required: &[&'static str],
         relax: bool,
     ) -> Result<CapabilityCheck, CapabilityBlocked> {
         let mut relaxed = Vec::new();
+        let mut relaxed_keys = Vec::new();
 
         for key in required {
             let state = self.state(key);
@@ -345,6 +418,7 @@ impl PlatformCapabilities {
                     state,
                 });
             }
+            relaxed_keys.push(*key);
             relaxed.push(
                 Diagnostic::new(
                     "NSK3001",
@@ -362,7 +436,10 @@ impl PlatformCapabilities {
             );
         }
 
-        Ok(CapabilityCheck { relaxed })
+        Ok(CapabilityCheck {
+            relaxed,
+            relaxed_keys,
+        })
     }
 }
 
@@ -371,6 +448,8 @@ impl PlatformCapabilities {
 pub struct CapabilityCheck {
     /// 被摘除的要求（每一项一条诊断）。
     pub relaxed: Vec<Diagnostic>,
+    /// 被摘除的能力键，与 [`Self::relaxed`] 一一对应。
+    pub relaxed_keys: Vec<&'static str>,
 }
 
 /// 能力校验不通过。

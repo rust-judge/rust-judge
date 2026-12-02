@@ -12,7 +12,7 @@ use crate::config::JudgeConfig;
 use crate::dto::{CmdRequest, CopyInRequest, RunRequest, RunResponse};
 use crate::error::JudgeError;
 use crate::types::{
-    capability, Diagnostic, NetworkPolicy, OutputPolicy, ResourceLimits, SandboxOutcome,
+    bounds, capability, Diagnostic, NetworkPolicy, OutputPolicy, ResourceLimits, SandboxOutcome,
     SandboxSpec, StdinSpec,
 };
 use crate::util::base64_encode;
@@ -70,7 +70,17 @@ pub fn prepare(request: RunRequest, config: &JudgeConfig) -> Result<PreparedRun,
 
     let mapped = build_cmd(cmd, config, &mut diagnostics)?;
 
-    let mut required = vec![capability::LIMIT_OUTPUT, capability::ISOLATION_NETWORK];
+    // 后端为每一次执行都向内核请求全部隔离域与 no_new_privileges
+    // （fail-closed 默认档案），所以它们无条件进入预检；
+    // 其余能力按请求内容按需加入。
+    let mut required = vec![
+        capability::LIMIT_OUTPUT,
+        capability::ISOLATION_PROCESS,
+        capability::ISOLATION_NETWORK,
+        capability::ISOLATION_IPC,
+        capability::ISOLATION_UTS,
+        capability::SECURITY_NO_NEW_PRIVILEGES,
+    ];
     let touches_files = !mapped.copy_in_sources.is_empty() || !mapped.spec.copy_out.is_empty();
     if touches_files {
         required.push(capability::ISOLATION_FILESYSTEM);
@@ -129,11 +139,41 @@ fn build_cmd(
             message: "'args[0]' contains NUL byte".to_string(),
         });
     }
-    let program_args: Vec<String> = args.collect();
-    if program_args.iter().any(|arg| arg.contains('\0')) {
+    // 内核只接受绝对路径或裸程序名（相对路径会被 PATH 语义歧义化），
+    // 在这里拒成 400，而不是放行进内核换一个 500。
+    let exe_path = std::path::Path::new(&executable);
+    if !exe_path.is_absolute() && exe_path.components().count() != 1 {
         return Err(JudgeError::InvalidRequest {
-            message: "argument contains NUL byte".to_string(),
+            message: format!(
+                "'args[0]' must be an absolute path or a bare program name, got {executable:?}"
+            ),
         });
+    }
+    let program_args: Vec<String> = args.collect();
+    if program_args.len() > bounds::MAX_ARGS {
+        return Err(JudgeError::InvalidRequest {
+            message: format!(
+                "too many arguments: {} (limit {})",
+                program_args.len(),
+                bounds::MAX_ARGS
+            ),
+        });
+    }
+    for (index, arg) in program_args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err(JudgeError::InvalidRequest {
+                message: format!("argument {index} contains NUL byte"),
+            });
+        }
+        if arg.len() > bounds::MAX_ARG_LEN {
+            return Err(JudgeError::InvalidRequest {
+                message: format!(
+                    "argument {index} is too long: {} bytes (limit {})",
+                    arg.len(),
+                    bounds::MAX_ARG_LEN
+                ),
+            });
+        }
     }
 
     let env = parse_env(&cmd.env)?;
@@ -261,6 +301,8 @@ fn build_cmd(
             network: NetworkPolicy::Disabled,
             copy_in: BTreeMap::new(),
             copy_out: all_outputs,
+            // 由编排层在能力预检之后填写（relax_unsupported 生效时非空）。
+            relaxed_capabilities: Vec::new(),
         },
         copy_in_sources: copy_in,
         copy_out,
@@ -276,9 +318,20 @@ fn parse_env(raw: &[String]) -> Result<Vec<(String, String)>, JudgeError> {
             .ok_or_else(|| JudgeError::InvalidRequest {
                 message: format!("env entry {entry:?} must be in KEY=VALUE form"),
             })?;
-        if key.is_empty() {
+        // 键字符集与值长度直接采用内核规则（`nsk-core::validation`），
+        // 在这里拒成 400，而不是放行进内核换一个 500。
+        if !bounds::is_valid_env_key(key) {
             return Err(JudgeError::InvalidRequest {
-                message: format!("env entry {entry:?} has an empty key"),
+                message: format!("env entry {entry:?} has an invalid key"),
+            });
+        }
+        if value.len() > bounds::MAX_ENV_VALUE_LEN {
+            return Err(JudgeError::InvalidRequest {
+                message: format!(
+                    "env entry {key:?} value is too long: {} bytes (limit {})",
+                    value.len(),
+                    bounds::MAX_ENV_VALUE_LEN
+                ),
             });
         }
         if key.contains('\0') || value.contains('\0') {
@@ -287,6 +340,15 @@ fn parse_env(raw: &[String]) -> Result<Vec<(String, String)>, JudgeError> {
             });
         }
         seen.insert(key.to_string(), value.to_string());
+    }
+    if seen.len() > bounds::MAX_ENV_COUNT {
+        return Err(JudgeError::InvalidRequest {
+            message: format!(
+                "too many env entries: {} (limit {})",
+                seen.len(),
+                bounds::MAX_ENV_COUNT
+            ),
+        });
     }
     Ok(seen.into_iter().collect())
 }
@@ -492,6 +554,97 @@ mod tests {
             prepare(req, &JudgeConfig::default()).unwrap_err().code(),
             "NSK1000"
         );
+    }
+
+    #[test]
+    fn rejects_relative_executable_with_path_components() {
+        // 内核只接受绝对路径或裸程序名；相对路径在这里就要拒成 400。
+        for exe in ["bin/echo", "./echo", "../echo"] {
+            let req = parse(&format!(r#"{{"cmd": [{{"args": ["{exe}"]}}]}}"#));
+            assert_eq!(
+                prepare(req, &JudgeConfig::default()).unwrap_err().code(),
+                "NSK1000",
+                "executable {exe:?} must be rejected"
+            );
+        }
+        // 裸程序名与绝对路径都合法。
+        for exe in ["echo", "/bin/echo"] {
+            let req = parse(&format!(r#"{{"cmd": [{{"args": ["{exe}"]}}]}}"#));
+            prepare(req, &JudgeConfig::default())
+                .unwrap_or_else(|err| panic!("executable {exe:?} should be accepted: {err}"));
+        }
+    }
+
+    #[test]
+    fn rejects_env_keys_outside_the_kernel_charset() {
+        for entry in ["A-B=x", "1A=x", "A B=x"] {
+            let req = parse(&format!(
+                r#"{{"cmd": [{{"args": ["/bin/true"], "env": ["{entry}"]}}]}}"#
+            ));
+            assert_eq!(
+                prepare(req, &JudgeConfig::default()).unwrap_err().code(),
+                "NSK1000",
+                "env entry {entry:?} must be rejected"
+            );
+        }
+        let req = parse(r#"{"cmd": [{"args": ["/bin/true"], "env": ["_A1=ok"]}]}"#);
+        prepare(req, &JudgeConfig::default()).expect("valid key should pass");
+    }
+
+    #[test]
+    fn rejects_oversized_env_and_args() {
+        let long_value = "x".repeat(bounds::MAX_ENV_VALUE_LEN + 1);
+        let req = parse(&format!(
+            r#"{{"cmd": [{{"args": ["/bin/true"], "env": ["K={long_value}"]}}]}}"#
+        ));
+        assert_eq!(
+            prepare(req, &JudgeConfig::default()).unwrap_err().code(),
+            "NSK1000"
+        );
+
+        let long_arg = "x".repeat(bounds::MAX_ARG_LEN + 1);
+        let req = parse(&format!(
+            r#"{{"cmd": [{{"args": ["/bin/true", "{long_arg}"]}}]}}"#
+        ));
+        assert_eq!(
+            prepare(req, &JudgeConfig::default()).unwrap_err().code(),
+            "NSK1000"
+        );
+
+        let envs: Vec<String> = (0..=bounds::MAX_ENV_COUNT)
+            .map(|i| format!("\"K{i}=v\""))
+            .collect();
+        let req = parse(&format!(
+            r#"{{"cmd": [{{"args": ["/bin/true"], "env": [{}]}}]}}"#,
+            envs.join(",")
+        ));
+        assert_eq!(
+            prepare(req, &JudgeConfig::default()).unwrap_err().code(),
+            "NSK1000"
+        );
+    }
+
+    #[test]
+    fn every_run_requires_all_isolation_domains() {
+        // 后端为每次执行都请求全部隔离域与 nnp，预检必须覆盖它们，
+        // 否则平台缺某个域时会从 422（预检拒绝）退化成 500（内核拒绝）。
+        let req = parse(r#"{"cmd": [{"args": ["/bin/true"]}]}"#);
+        let prepared = prepare(req, &JudgeConfig::default()).expect("should map");
+        for key in [
+            capability::ISOLATION_PROCESS,
+            capability::ISOLATION_FILESYSTEM, // 无文件读写时不要求
+            capability::ISOLATION_NETWORK,
+            capability::ISOLATION_IPC,
+            capability::ISOLATION_UTS,
+            capability::SECURITY_NO_NEW_PRIVILEGES,
+        ] {
+            let expected = key != capability::ISOLATION_FILESYSTEM;
+            assert_eq!(
+                prepared.required_capabilities.contains(&key),
+                expected,
+                "capability {key}"
+            );
+        }
     }
 
     #[test]

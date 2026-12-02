@@ -190,15 +190,17 @@ curl -s -X DELETE localhost:5050/file/$ID -o /dev/null -w '%{http_code}\n'   # 2
 ### 测试
 
 ```bash
-cargo test --workspace     # 81 个单元/集成测试 + 1 个 doctest
+cargo test --workspace     # 95 个单元/集成测试 + 1 个 doctest
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-测试分布：`nsk-file-store` 8、`nsk-judge` 32、`nsk-server` 28 + HTTP 集成 13。
-其中 `backend::nsk` 的 21 项覆盖：13 个状态映射、能力逐键映射、限额与工作区映射、
+测试分布：`nsk-file-store` 8、`nsk-judge` 37、`nsk-server` 37 + HTTP 集成 13。
+其中 `backend::nsk` 的 30 项覆盖：13 个状态映射（含序列化名称 / `is_kernel_failure`
+与内核逐变体对齐）、镜像边界常量与内核对齐、`NSK_COMPAT_VERSION` 与内核工作区版本对齐、
+能力逐键映射、限额与工作区映射（含钳制与内核不变量）、relax 降级摘除策略域、
 工作区路径与内核一致、fail-closed 拒绝，以及 create→copyIn→start→wait→copyOut→cleanup
-全链路（成功 / 失败 / 取消三条路径都会断言**不残留工作区**）。
+全链路（成功 / 失败 / 取消 / relax 降级四条路径都会断言**不残留工作区**）。
 
 ---
 
@@ -227,7 +229,7 @@ cargo fmt --all --check
 
 | code | HTTP | 含义 |
 | --- | --- | --- |
-| `NSK1000` | 400 | 请求结构非法 / 字段越界 / `cmd` 长度不为 1 |
+| `NSK1000` | 400 | 请求结构非法 / 字段越界（可执行文件形式、参数与 env 边界同内核规则）/ `cmd` 长度不为 1 |
 | `NSK1001` | 400 | 路径不安全（绝对路径、`..`、反斜杠、控制字符） |
 | `NSK1002` | 400 | `copy_in` 引用的 `fileId` 非法或不存在 |
 | `NSK1401` | 401 | 缺少或错误的 Bearer 令牌 |
@@ -244,8 +246,10 @@ cargo fmt --all --check
 模式下被折叠）、`NSK1200`（输出上限被服务端钳制）、`NSK1300`（文件非 UTF-8，已 base64）、
 `NSK1003`（声明的 `copy_out` 文件没产出 → `File Error`）。
 
-真实内核后端另外会产出：`NSK1211`（限额超出内核边界被钳制）、`NSK1212`（进程被信号终止）、
-`NSK1213`（取消后跳过 `copy_out`）、`NSK1301`（`copy_out` 文件读不到，不伪造内容）、
+真实内核后端另外会产出：`NSK1211`（限额超出内核边界 / 违反内核不变量被钳制）、
+`NSK1212`（进程被信号终止）、`NSK1213`（取消后跳过 `copy_out`）、`NSK1215`
+（`relax_unsupported` 放行的要求域已在内核策略里摘除）、`NSK1216`（relax 的能力键
+无法映射到内核策略，已忽略）、`NSK1301`（`copy_out` 文件读不到，不伪造内容）、
 `NSK1500`（沙箱资源回收失败）；内核自己的诊断（`NSK4xxx` OOM / `NSK7xxx` 清理等）
 原样透传，`detail` 里带 `source: "nsk"` 与严重级别。
 
@@ -267,7 +271,7 @@ cargo fmt --all --check
 | | `NSK_FILE_STORE_BYTES` | `512 MiB` | 缓存总量上限 |
 | | `NSK_FILE_TTL_SECS` | `1800` | 缓存 TTL |
 | | `NSK_REQUEST_TIMEOUT_SECS` | `30` | 服务层保护性超时 |
-| `--allow-relax-unsupported` | `NSK_ALLOW_RELAX_UNSUPPORTED` | `false` | 允许请求摘除不支持的能力（每次降级都写诊断） |
+| `--allow-relax-unsupported` | `NSK_ALLOW_RELAX_UNSUPPORTED` | `false` | 允许请求摘除不支持的能力（每次降级都写诊断，且摘除会传导到内核策略） |
 | `--verdict-mode` | `NSK_VERDICT_MODE` | `extended` | `extended` 或 `go-judge`（后者折叠 NSK 独有状态） |
 | | `RUST_LOG` | `info,tower_http=warn` | 日志级别 |
 
@@ -317,14 +321,31 @@ create(spec) → 写 copyIn → start(id) → wait(id)〔轮询 CancelToken → 
    的路径**不放进** `files`（服务层判 `File Error`），绝不伪造空内容。
 5. **取消要等到终态。** `cancel(id)` 之后仍然 `wait(id)`：只有见到终态才能确认进程树
    已死，这时 `cleanup` 才有意义。
+6. **`relax_unsupported` 会传导到内核策略。** 能力预检放行的每一项降级都写进
+   `SandboxSpec::relaxed_capabilities`，后端按它从内核策略里摘除对应的要求域
+   （隔离域 / `no_new_privileges` / CPU 限额），服务层 `NSK3001` 与后端 `NSK1215`
+   各留一条诊断。没有这一步，内核仍按全隔离 fail-closed，显式降级会被拒成 500。
+   内存 / 进程数限额在内核是必填且零机制时必拒，没有「不限」的编码，relax 对它们
+   保持原值、由内核自己裁决 —— 那仍然是 fail-closed，不是静默放行。
+7. **映射对齐内核，而不是等内核拒绝。** 能拒成 400 的畸形输入（相对路径可执行文件、
+   env 键字符集、参数 / env 越界）在映射层就拒掉；能钳制的限额（含内核不变量
+   `cpu_time <= wall_time`、`max_output >= combined`）钳制并记 `NSK1211`。
+   镜像常量（`nsk-judge::types::bounds`）与 `nsk-core::validation` 的一致性、
+   13 个状态的序列化名称与 `is_kernel_failure` 分类，都有单测逐变体对着内核断言。
+
+### 版本兼容
+
+`NskBackend` 编译时对齐的 NSK 版本写在 `NSK_COMPAT_VERSION`（当前 `0.1.0`，即
+`../erustcn` 工作区的 crate 版本）。内核 crate 不在运行时暴露版本，所以用
+`compat_version_matches_the_kernel_workspace` 单测直接读内核清单断言两者一致：
+内核升级而常量没跟上时测试失败，而不是悄悄漂移。`/version` 的 `provider.version`
+上报的就是这个值。
 
 已知缺口（已记进 `to-do.md`）：
 
 - 内核 `SandboxManager` 没有公开的"移除注册表条目"接口，`create/start/wait` 直连的
   用法会在长跑服务里累积终态记录（`execute()` 内部会 remove，但我们需要在 start 前
   写 `copyIn`，用不了它）；
-- `relax_unsupported` 只作用于服务层能力预检，没有传导到内核策略 —— 允许降级时
-  内核仍会按"全隔离"拒绝，需要扩展 `SandboxSpec` 镜像类型（P0-2）。
 
 ---
 

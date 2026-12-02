@@ -13,7 +13,7 @@
 | 阶段 | 目标 | 状态 |
 | --- | --- | --- |
 | M0 · 骨架 | 可编译、可测试的服务层骨架 + 文档 | `[x]` 已完成（2026-12-01） |
-| M1 · Phase 1 MVP | 接入真实内核，`/run` 能实际执行受限程序 | `[~]` P0-1 已完成，P0-2/3/4 待做 |
+| M1 · Phase 1 MVP | 接入真实内核，`/run` 能实际执行受限程序 | `[~]` P0-1/P0-2 已完成，P0-3/P0-4 待做 |
 | M2 · Phase 2 守门 | 指标、鉴权、限流、gRPC、编译运行编排 | `[ ]` |
 | M3 · Phase 3 交互 | WebSocket / 流式 / 多命令管道 | `[ ]` |
 
@@ -79,20 +79,38 @@
   `/run` 在能力不足时 `422` 且不创建沙箱；编排全链路用内核 mock provider + 测试专用
   的 relax 档跑通（成功 / 失败 / 取消）。**真实隔离执行仍需 Linux 主机验收。**
 
-### P0-2 字段映射对齐
+### P0-2 字段映射对齐 — `[x]` 已完成（2026-12-02）
 
-- [ ] 关掉镜像类型与 `nsk-core` 的语义漂移：加一个编译期映射函数 + 单测，
-      断言 `SandboxStatus` 13 个变体逐个对应
-      （`backend/nsk.rs::map_status` 已按要求做到「13 变体逐个列出、无 `_ =>`」，
-      单测 `maps_every_kernel_status` 守着；正式收口时确认是否放到 `nsk-judge`）
-- [ ] `ResourceLimits` 的 `Option` 语义与内核核对（`None` = 未要求，不是无限）
-- [ ] `OutputPolicy` 的 `combined_limit_bytes` 在内核侧是否原生支持；不支持则服务层自行裁剪
-- [ ] ecosystem 版本口径：确认 NSK crate 版本与本项目声明的兼容矩阵（设计稿 §13-7）
-- [ ] **新发现**：`relax_unsupported` 没有传导到内核策略。服务层允许降级时仍按"全隔离"
-      构 spec，内核会以 `CapabilityInsufficient` 拒绝（500 而不是降级执行），
-      需要在 `SandboxSpec` 镜像里加 relax 信息并在 `build_policy` 里摘除对应域
+- [x] 关掉镜像类型与 `nsk-core` 的语义漂移。**收口结论：`map_status` 留在
+      `nsk-server::backend::nsk`**——镜像层的意义就是让 `nsk-judge` 不依赖
+      `nsk-core`，挪过去方向反了。漂移守门三件套：无 `_ =>` 的穷尽 match（编译期）、
+      `maps_every_kernel_status`（13 变体逐个断言）、`mirror_status_matches_the_kernel`
+      （序列化名称与 `is_kernel_failure` 逐变体对着内核查）
+- [x] `ResourceLimits` 的 `Option` 语义与内核核对完毕：内核必填字段 `None` 时沿用
+      `minimal()` 参考值；内核可选字段（`cpu_time` / `cpu_quota`）`None` 原样映射为
+      「不限」。新守住两条内核不变量：`0 < cpu_time <= wall_time`（越界钳制 + `NSK1211`，
+      原来是放行进内核换 500）、`cpu_quota` 两端钳到 `0.05..=1024` 核
+- [x] `OutputPolicy::combined_limit_bytes` 内核**原生支持**（supervisor `OutputTracker`
+      同时跟踪单流与合计），服务层不自行裁剪；只钳进 `[1KiB, 1GiB]` 边界并保住
+      `combined >= max(单流)`、`resources.max_output >= combined` 两条不变量，
+      `limits.max_output_bytes` 显式给出时不再被 combined 覆盖
+- [x] ecosystem 版本口径：内核 crate `0.1.0` = `NSK_COMPAT_VERSION`，
+      `compat_version_matches_the_kernel_workspace` 单测直接读内核清单断言一致
+      （设计稿 §13-7）
+- [x] **`relax_unsupported` 已传导到内核策略**：`SandboxSpec` 新增
+      `relaxed_capabilities`（编排层从能力预检写入），`build_policy` 按键摘除对应域
+      （5 个隔离域 + `no_new_privileges` + CPU 限额），服务层 `NSK3001` 与后端
+      `NSK1215` 双诊断。能力键补齐 `isolation.process/ipc/uts` 与
+      `security.no_new_privileges`（后端每次执行都请求它们，不进预检会把 422 退化成
+      500）。内存 / 进程数限额内核必填且零机制必拒，没有可摘除的域，保持原值由内核
+      裁决。全链路单测：mock provider 上 relax 请求真实执行成功（修复前是 500）
+- [x] 顺手对齐的结构校验（同漂移类）：可执行文件必须是绝对路径或裸程序名、
+      env 键字符集 / 值长度 / 条数、参数条数与长度——映射层拒成 400 而不是内核 500；
+      镜像常量 `nsk-judge::types::bounds` 与 `nsk-core::validation` 有逐值对齐单测
 
-**完成定义**：映射单测覆盖 13 个状态 × 2 种 verdict 口径，无 `_ =>` 兜底分支。
+**完成定义**：映射单测覆盖 13 个状态 × 2 种 verdict 口径
+（`verdict::tests::maps_all_thirteen_statuses_in_both_modes`），
+`verdict::map_status` 与 `backend::nsk::map_status` 均无 `_ =>` 兜底分支。✅
 
 ### P0-3 Linux 真实集成测试
 
