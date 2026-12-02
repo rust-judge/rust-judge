@@ -299,8 +299,36 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-测试分布：`nsk-file-store` 8、`nsk-judge` 40、`nsk-server` 43 + HTTP 集成 13。
-真实执行另有一套只在 Linux 目标主机上跑的用例，见下节。
+### 线上自检：一条 curl 脚本
+
+`dev/smoke/curl-tests.sh` 只用 `curl` + `jq`，对着**已运行**的实例做端到端自检
+（探针、执行、文件缓存、错误码），每个用例打印 PASS/FAIL，失败退出码 1：
+
+```bash
+./dev/smoke/curl-tests.sh                              # 默认 http://127.0.0.1:5050
+./dev/smoke/curl-tests.sh http://<公网IP>:5050          # 当前线上部署（无鉴权）
+TOKEN=xxx ./dev/smoke/curl-tests.sh https://judge.example.com   # 开了令牌时
+```
+
+覆盖：`/healthz`、`/version`、`/config`（含能力矩阵断言）、`/run` 的 echo / stdin /
+`copy_in` / `gcc 编译运行` / 超时 / `copy_out_cached` + `fileId` 复用，以及
+`/file` 上传→下载→删除、非法 JSON / 未知路径 / 空上传 / 未知字段四个错误码。
+`real_kernel=false`（`--backend mock`）时执行类断言自动 SKIP，只验协议。
+
+手动打一发最小请求就够判断「通不通」：
+
+```bash
+curl -s -X POST http://<host>:5050/run -H 'content-type: application/json' -d '{
+  "request_id":"t1",
+  "cmd":[{"args":["/bin/echo","hello"],"copy_out":["stdout"],
+          "cpu_limit_ns":1000000000,"wall_time_ns":5000000000,
+          "memory_limit_bytes":268435456,"process_limit":16}]}' | jq
+```
+
+期望 `verdict: "Accepted"` 且 `files.stdout == "hello\n"`；若返回 `422 NSK3000`，
+说明宿主机还缺 `bwrap` / cgroup 能力（见上面「以二进制方式常驻」一节的 `/config` 自检）。
+
+测试分布：`nsk-file-store` 8、`nsk-judge` 40、`nsk-server` 43 + HTTP 集成 13。真实执行另有一套只在 Linux 目标主机上跑的用例，见下节。
 其中 `backend::nsk` 的 30 项覆盖：13 个状态映射（含序列化名称 / `is_kernel_failure`
 与内核逐变体对齐）、镜像边界常量与内核对齐、`NSK_COMPAT_VERSION` 与内核工作区版本对齐、
 能力逐键映射、限额与工作区映射（含钳制与内核不变量）、relax 降级摘除策略域、
