@@ -13,7 +13,7 @@
 | 阶段 | 目标 | 状态 |
 | --- | --- | --- |
 | M0 · 骨架 | 可编译、可测试的服务层骨架 + 文档 | `[x]` 已完成（2026-12-01） |
-| M1 · Phase 1 MVP | 接入真实内核，`/run` 能实际执行受限程序 | `[~]` P0-1/P0-2/P0-3 已完成，P0-4 待做 |
+| M1 · Phase 1 MVP | 接入真实内核，`/run` 能实际执行受限程序 | `[x]` 已完成（2026-12-02；P0-1～P0-4） |
 | M2 · Phase 2 守门 | 指标、鉴权、限流、gRPC、编译运行编排 | `[ ]` |
 | M3 · Phase 3 交互 | WebSocket / 流式 / 多命令管道 | `[ ]` |
 
@@ -21,7 +21,7 @@
 > M1 的 `NskBackend` 已落地并跑通完整编排链路（成功 / 失败 / 取消，且都断言不残留工作区），
 > 真实隔离执行已在 Linux 主机（bubblewrap + cgroup v2，容器环境）上通过 P0-3 的 10 个用例验收：
 > 正常执行 / TLE / OOM / PID 超限 / 输出截断 / 磁盘超限 / 能力不足 422 / SIGTERM 取消 /
-> 符号链接逃逸。默认后端仍是 `mock`（默认值决策见 P0-4）。
+> 符号链接逃逸。默认后端自 P0-4 起是 `nsk`，桩后端必须显式选。
 
 ---
 
@@ -75,7 +75,7 @@
 - `cleanup_on_exit` 置 `false`：`copyOut` 要在 `wait` 之后读，内核删了就读不到；
   代价是工作区由服务层自己删（同一个守卫里做）。
 - 未要求的限额沿用 `SandboxPolicy::minimal()` 参考值；越界值钳制到内核边界并记 `NSK1211`。
-- 新增 `NSK_BACKEND`/`--backend` 开关（默认仍是 `mock`，默认值决策属于 P0-4），
+- 新增 `NSK_BACKEND`/`--backend` 开关（当时默认仍是 `mock`，默认值决策见 P0-4），
   启动日志逐键打印能力摘要。
 - 开发机上（无可用隔离机制）已验证：`/version` 报 `real_kernel: true`、能力逐键上报、
   `/run` 在能力不足时 `422` 且不创建沙箱；编排全链路用内核 mock provider + 测试专用
@@ -146,14 +146,25 @@
   （沙箱进程从未进入 cgroup，限额与证据全失效）；改成 pre-exec 里自写 `cgroup.procs`
   才消掉与 bwrap 早期 fork 的竞争。细节见 README「P0-3 在真实主机上查出的内核缺陷」。
 
-### P0-4 后端选择机制
+### P0-4 后端选择机制 — `[x]` 已完成（2026-12-02）
 
-> 切换开关已随 P0-1 落地（`NSK_BACKEND`/`--backend`，默认 `mock`，取值非法或内核不可用
-> 时启动失败）。剩下的是**默认值决策**与摘要日志的形态。
+- [x] `NSK_BACKEND=mock|nsk` 显式切换，**默认 `nsk`**；内核不可用时启动失败，
+      不退回桩后端。没有内核的机器（CI / 协议联调）必须显式 `--backend mock`
+- [x] 第二道守门 `ensure_backend_is_honest`：`nsk` 却装配出内核自带的 mock provider
+      （能装配、能力全 `available`、但什么都不执行）→ **启动失败**，不是 WARN。
+      这是 P0-4 真正的漏洞所在：只看"装配是否成功"会在这一步静默降级
+- [x] 启动摘要定型为三段：一行统计（backend / provider / platform / kernel_version /
+      `real_kernel` + `total/available/failed/unsupported`）、逐键能力明细、
+      一条把全部退化键压成一行的 WARN（决定请求是否会被 422，不该埋在 INFO 里）
+- [x] `real_kernel: false` 的 WARN 保留，且只在显式 `mock` 时出现
 
-- [ ] `NSK_BACKEND=mock|nsk` 显式切换，默认值待定（建议默认 `nsk`，缺失内核时**启动失败**，
-      而不是悄悄降级成 mock）
-- [x] 启动时打印 provider、平台、能力摘要；`real_kernel: false` 继续保持 WARN 日志
+**默认值决策**（对应「未决问题 #6」）：选 `nsk`。桩后端只能显式选——理由不是技术性的，
+是交付诚实：默认跑一个"每个请求都返回脚本内容"的后端，等于默认交付一个假服务。
+
+**完成定义**：`cargo test --workspace` 中 6 项守住选择机制（默认值、`mock` 需显式、
+取值字符串往返、桩 provider 被拒、能力摘要计数、全部可用时的空退化清单）；
+开发机实测：默认启动打印 `backend=nsk provider=macos real_kernel=true` + 退化 WARN，
+`--backend mock` 打印 `real_kernel=false` 的 WARN。✅
 
 ---
 
@@ -241,7 +252,7 @@
 | 3 | `ProcessLimitExceeded` / `DiskLimitExceeded` / `Cancelled` 用扩展 verdict 还是折叠 | 产品 | 已实现两种口径（`--verdict-mode`），需定默认值 |
 | 4 | 缓存满时 LRU 淘汰还是拒绝新上传 | 运维 | 当前是拒绝（`507`） |
 | 5 | 服务层超时（`504`）后，内核侧是否保证进程树已死 | 内核 | 需要 NSK 给出终止保证，否则 `504` 不可信 |
-| 6 | 默认后端是 `nsk` 还是 `mock` | 交付 | 建议 `nsk`，缺失即启动失败 |
+| 6 | 默认后端是 `nsk` 还是 `mock` | 交付 | **已定：`nsk`**（P0-4，2026-12-02）。缺失内核即启动失败，桩后端必须显式选 |
 | 7 | macOS / Windows 是否对外宣称「支持」 | 产品 | 机制性限制，建议明确标注「仅开发验证」 |
 
 ---

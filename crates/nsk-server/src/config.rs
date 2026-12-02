@@ -23,12 +23,17 @@ impl ConfigError {
 ///
 /// 真实内核与桩后端的切换必须是**显式**的：`nsk` 缺失内核时启动失败，
 /// 绝不悄悄退回 `mock`——那会让部署方以为自己在跑沙箱。
+///
+/// **默认是 `nsk`**（P0-4 的决策）：这个服务的存在意义就是执行受限程序，
+/// 默认跑一个"什么都返回不了"的桩后端等于默认交付一个假服务。代价是没装
+/// 内核的机器上必须显式 `NSK_BACKEND=mock` 才能启动——这正是我们要的：
+/// 想跑桩后端的人一定知道自己为什么跑。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendKind {
-    /// 桩后端：校验收发都真实，但不执行任何程序。
-    #[default]
+    /// 桩后端：校验收发都真实，但不执行任何程序。**必须显式选择**。
     Mock,
-    /// 真实 NSK 内核。
+    /// 真实 NSK 内核（默认）。
+    #[default]
     Nsk,
 }
 
@@ -282,7 +287,7 @@ USAGE:
     nsk-server [OPTIONS]
 
 OPTIONS:
-        --backend <KIND>             执行后端：mock（默认）或 nsk
+        --backend <KIND>             执行后端：nsk（默认，真实内核）或 mock（桩后端，不执行程序）
     -b, --bind <ADDR>             监听地址，默认 127.0.0.1:5050
     -t, --auth-token <TOKEN>      Bearer 令牌鉴权
     -p, --parallelism <N>         并发执行预算，默认 8
@@ -345,11 +350,30 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let config = ServerConfig::default();
-        assert_eq!(config.backend, BackendKind::Mock);
+        // 默认必须是真实内核：桩后端只能显式选（见 `stub_backend_must_be_explicit`）。
+        assert_eq!(config.backend, BackendKind::Nsk);
         assert_eq!(config.max_parallelism, 8);
         assert!(config.auth_token.is_none());
         assert!(!config.allow_relax_unsupported);
         assert_eq!(config.verdict_mode, VerdictMode::Extended);
+    }
+
+    #[test]
+    fn stub_backend_must_be_explicit() {
+        // 默认不落在桩后端上，且桩后端仍可显式选择（开发机 / 协议联调）。
+        let mut config = ServerConfig::default();
+        config
+            .apply_args(&["--backend".to_string(), "mock".to_string()])
+            .expect("mock is a valid backend");
+        assert_eq!(config.backend, BackendKind::Mock);
+
+        // 两个取值都能从字符串稳定往返，`/config` 上报的字符串不会被悄悄改掉。
+        for kind in [BackendKind::Nsk, BackendKind::Mock] {
+            assert_eq!(
+                BackendKind::parse(kind.as_str(), "test").expect("own name parses"),
+                kind
+            );
+        }
     }
 
     #[test]

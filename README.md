@@ -13,17 +13,28 @@
 
 ## 当前状态：Phase 1 + 真实内核后端已接入
 
-默认启动的仍是桩后端（`MockBackend`）：协议、校验、能力预检、编排、文件缓存全部真实，
-但 **不执行任何程序**。真实内核后端已经实现（`crates/nsk-server/src/backend/nsk.rs`），
-用 `--backend nsk` / `NSK_BACKEND=nsk` 显式启用：
+默认启动的是**真实内核**（`--backend nsk`，P0-4 起成为默认值）：`/run` 会真正在
+NSK 沙箱里执行受限程序。桩后端（`MockBackend`，脚本化结果、不执行任何程序）仍然保留，
+但**必须显式选择**：
 
 ```console
-$ nsk-server --backend nsk                       # 需要可用的 NSK provider
+$ nsk-server                                     # 默认：真实内核，需要可用的 NSK provider
 $ curl -s localhost:5050/version | jq .provider
 { "name": "linux", "platform": "linux", "version": "0.1.0", "real_kernel": true }
 ```
 
-后端不会自己"看起来能用"：内核缺失/provider 不可用时**启动失败**，而不是退回桩后端。
+没装内核的机器上（CI、协议联调、开发机的功能验证）显式退回桩后端：
+
+```console
+$ nsk-server --backend mock                      # 桩后端：什么程序都不执行
+```
+
+后端不会自己"看起来能用"，两道启动守门：
+
+1. 内核缺失 / provider 不可用 → **启动失败**，绝不退回桩后端；
+2. `NSK_BACKEND=nsk` 却装配出内核自带的 mock provider（能装配、能力"看起来可用"，
+   但什么都不执行）→ 同样**启动失败**。这正是设计稿 §9 禁止的静默降级。
+
 `real_kernel: false` 是刻意的诚实上报 —— 部署方不该误以为自己在跑沙箱。
 
 | 能力 | 状态 |
@@ -33,10 +44,12 @@ $ curl -s localhost:5050/version | jq .provider
 | 状态 → verdict 映射（含内核失败强制错误化） | ✅ 可用 |
 | 文件缓存（`fileId` / TTL / 容量上限 / 作用域清理） | ✅ 可用（内存后端） |
 | 并发预算（超限 `429`）、服务层超时（`504`） | ✅ 可用 |
-| 真实进程执行与隔离（`--backend nsk`） | ✅ Linux 实机验收通过（bubblewrap + cgroup v2，见「Linux 集成测试」） |
+| 真实进程执行与隔离（默认后端） | ✅ Linux 实机验收通过（bubblewrap + cgroup v2，见「Linux 集成测试」） |
 | `/metrics`、gRPC、`/ws`、`/stream` | ⬜ Phase 2 / 3 |
 
-启动日志会逐键打印平台能力（`available` / `unsupported` / `failed`），`/config` 里是同一份快照。
+启动日志分三段：一行摘要（后端 / provider / 平台 / 兼容版本 / `real_kernel` +
+能力计数 `total / available / failed / unsupported`）、逐键能力明细、以及一条把全部
+退化键压成一行的 WARN。`/config` 里是同一份快照。
 
 ---
 
@@ -49,7 +62,7 @@ flowchart TB
     HTTP --> EX["编排<br/>校验 · 预算 · 超时"]
     EX --> MAP["映射<br/>DTO → SandboxSpec<br/>状态 → verdict"]
     EX --> BE["ExecutorBackend"]
-    BE --> MOCK["MockBackend<br/>（默认，不执行）"]
+    BE --> MOCK["MockBackend<br/>（显式启用，不执行）"]
     BE --> NSK["NskBackend<br/>create → start → wait"]
     NSK --> RT["nsk-runtime<br/>SandboxManager"]
     RT --> PROV["Linux / macOS / Windows Provider"]
@@ -129,11 +142,12 @@ rust-judge/
 ```bash
 git clone <nsk-repo> ../erustcn      # 与 rust-judge 同级
 cargo build --release
-./target/release/nsk-server --bind 127.0.0.1:5050                   # 桩后端
-./target/release/nsk-server --bind 127.0.0.1:5050 --backend nsk     # 真实内核
+./target/release/nsk-server --bind 127.0.0.1:5050                   # 默认：真实内核
+./target/release/nsk-server --bind 127.0.0.1:5050 --backend mock    # 桩后端（不执行程序）
 ```
 
-`NSK_BACKEND=nsk` 与 `--backend nsk` 等价；内核不可用时启动直接失败，不降级。
+`NSK_BACKEND=nsk` 与 `--backend nsk` 等价（且是默认值）；内核不可用时启动直接失败，不降级。
+没有内核的机器（CI、只联调协议）要显式 `--backend mock`，否则启动就会报错退出。
 
 ### 跑一次 `/run`
 
@@ -170,7 +184,8 @@ curl -s -X POST localhost:5050/run \
 }
 ```
 
-> `files.out.bin` 的内容来自桩后端，真实执行时这里才是程序产物。
+> 上面的响应示例来自桩后端（`--backend mock`）：`files.out.bin` 是脚本化内容，
+> 真实内核执行时这里才是程序的实际产物。
 
 ### 文件缓存闭环
 
@@ -190,18 +205,22 @@ curl -s -X DELETE localhost:5050/file/$ID -o /dev/null -w '%{http_code}\n'   # 2
 ### 测试
 
 ```bash
-cargo test --workspace     # 95 个单元/集成测试 + 1 个 doctest（开发机）
+cargo test --workspace     # 104 个单元/集成测试 + 1 个 doctest（开发机）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-测试分布：`nsk-file-store` 8、`nsk-judge` 40、`nsk-server` 37 + HTTP 集成 13。
+测试分布：`nsk-file-store` 8、`nsk-judge` 40、`nsk-server` 43 + HTTP 集成 13。
 真实执行另有一套只在 Linux 目标主机上跑的用例，见下节。
 其中 `backend::nsk` 的 30 项覆盖：13 个状态映射（含序列化名称 / `is_kernel_failure`
 与内核逐变体对齐）、镜像边界常量与内核对齐、`NSK_COMPAT_VERSION` 与内核工作区版本对齐、
 能力逐键映射、限额与工作区映射（含钳制与内核不变量）、relax 降级摘除策略域、
 工作区路径与内核一致、fail-closed 拒绝，以及 create→copyIn→start→wait→copyOut→cleanup
 全链路（成功 / 失败 / 取消 / relax 降级四条路径都会断言**不残留工作区**）。
+
+后端选择（P0-4）另有 6 项：默认值落在 `nsk`、`mock` 只能显式选、取值字符串往返、
+`nsk` 装配出桩 provider 时拒绝启动（`ensure_backend_is_honest`），以及能力摘要的
+计数与退化清单。
 
 ### Linux 集成测试（P0-3）
 
@@ -305,7 +324,7 @@ cargo test -p nsk-server --features linux-integration
 
 | 参数 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `--backend` | `NSK_BACKEND` | `mock` | `mock`（脚本化结果）或 `nsk`（真实内核）；`nsk` 不可用时启动失败 |
+| `--backend` | `NSK_BACKEND` | `nsk` | `nsk`（真实内核，默认）或 `mock`（脚本化结果，必须显式选）；`nsk` 不可用、或装配出内核的桩 provider 时启动失败 |
 | `-b/--bind` | `NSK_BIND` | `127.0.0.1:5050` | 监听地址 |
 | `-t/--auth-token` | `NSK_AUTH_TOKEN` | 无 | Bearer 令牌；`/healthz` 除外 |
 | `-p/--parallelism` | `NSK_MAX_PARALLELISM` | `8` | 并发预算，超限 `429` |
@@ -377,6 +396,38 @@ create(spec) → 写 copyIn → start(id) → wait(id)〔轮询 CancelToken → 
    `cpu_time <= wall_time`、`max_output >= combined`）钳制并记 `NSK1211`。
    镜像常量（`nsk-judge::types::bounds`）与 `nsk-core::validation` 的一致性、
    13 个状态的序列化名称与 `is_kernel_failure` 分类，都有单测逐变体对着内核断言。
+
+### 后端选择与启动守门（P0-4）
+
+默认值是 `nsk`。理由是**交付诚实**：这个服务存在的意义就是执行受限程序，默认跑桩后端
+等于默认交付一个"每个请求都返回脚本内容"的假服务；而显式选择 `mock` 的人一定知道
+自己在干什么（联调协议、跑 CI、在没装内核的机器上看接口形状）。
+
+三条启动规则：
+
+| 情形 | 行为 |
+| --- | --- |
+| `--backend nsk`，provider 不可用（缺 bubblewrap / cgroup） | 启动失败，`ExitCode::FAILURE` |
+| `--backend nsk`，装配出内核自带的 mock provider | 启动失败（`BackendSelectionError::StubKernelProvider`），不降级 |
+| `--backend mock` | 启动，`real_kernel: false`，WARN 说明"什么都不执行" |
+
+第二条是最容易漏的：内核的 mock provider 能成功装配、能力还全报 `available`，
+唯一的区别是 `provider_name == "mock"`。只看"能不能装配"就会在这里静默降级，
+所以 `ensure_backend_is_honest` 单独守这一条，并有单测钉住它是错误而非 WARN。
+
+启动日志的形态：
+
+```text
+INFO  execution backend ready backend=nsk provider=macos platform=macos kernel_version=0.1.0 \
+      real_kernel=true capabilities_total=12 capabilities_available=6 capabilities_failed=2 capabilities_unsupported=4
+INFO  platform capability capability=isolation.filesystem state="failed"
+...（逐键）
+WARN  execution backend is degraded: requests requiring these capabilities are rejected with 422 \
+      degraded=isolation.filesystem=failed, isolation.network=failed, ...
+```
+
+摘要行给出可直接检索的计数，逐键行保留 `failed` / `unsupported` 的区别，退化清单压成
+一条 WARN —— 它决定请求会不会被 `422` 拒绝，不该混在一堆 INFO 里靠人翻。
 
 ### 版本兼容
 

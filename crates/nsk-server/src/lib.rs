@@ -8,8 +8,10 @@
 //!                  nsk-file-store           backend::nsk（nsk-runtime）
 //! ```
 //!
-//! 后端由 `--backend` / `NSK_BACKEND` 显式选择：默认 `mock`（脚本化结果，
-//! 不执行任何程序），`nsk` 走真实内核。真实内核不可用时启动失败，不降级。
+//! 后端由 `--backend` / `NSK_BACKEND` 显式选择：默认 `nsk`（真实内核），
+//! `mock` 是脚本化桩后端（不执行任何程序），必须显式选。真实内核不可用时
+//! 启动失败，不降级；`nsk` 却拿到内核自带的 mock provider 同样启动失败
+//! （见 [`backend::ensure_backend_is_honest`]）。
 
 pub mod auth;
 pub mod backend;

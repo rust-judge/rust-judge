@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use nsk_judge::backend::ExecutorBackend;
 use nsk_judge::mock::MockBackend;
-use nsk_server::backend::{NskBackend, NskBackendConfig};
+use nsk_server::backend::{
+    ensure_backend_is_honest, CapabilitySummary, NskBackend, NskBackendConfig,
+};
 use nsk_server::config::BackendKind;
 use nsk_server::{router, AppState, ServerConfig};
 use tokio::net::TcpListener;
@@ -63,6 +65,15 @@ async fn main() -> ExitCode {
         }
     };
     let provider = backend.provider_info();
+
+    // 第二道守门：`nsk` 装配成功还不够，provider 必须是真实内核。
+    // 内核自带的 mock provider 会"装配成功、能力看起来可用"，但什么都不执行；
+    // 继续启动就是静默降级，直接拒绝。
+    if let Err(err) = ensure_backend_is_honest(config.backend, &provider) {
+        tracing::error!("{err}");
+        return ExitCode::FAILURE;
+    }
+
     let capabilities = backend.capabilities();
     if !provider.real_kernel {
         tracing::warn!(
@@ -187,20 +198,33 @@ async fn build_backend(config: &ServerConfig) -> Result<Arc<dyn ExecutorBackend>
     }
 }
 
-/// 启动时打印 provider、平台与能力摘要。
+/// 启动时打印 provider、平台与能力摘要（P0-4 定下的形态）。
 ///
-/// 这是运维判断"这台机器到底能跑什么"的第一手信息，按能力键逐条打印，
-/// 不做布尔化压缩。
+/// 三段：
+///
+/// 1. **一行摘要**：后端、provider、平台、内核兼容版本、`real_kernel`，
+///    以及能力的 `total / available / failed / unsupported` 计数——运维第一眼
+///    就能判断"这台机器能不能用于生产"；
+/// 2. **逐键明细**：每个能力键一行，不做布尔化压缩（`failed` 和 `unsupported`
+///    的处置完全不同）；
+/// 3. **一条退化告警**：只要有键不是 `available`，就把完整清单压成一行 WARN。
+///    用 WARN 是因为这直接决定请求会不会被 422 拒绝，不该埋在 INFO 里翻。
 fn log_backend_summary(
     provider: &nsk_judge::backend::ProviderInfo,
     capabilities: &nsk_judge::types::PlatformCapabilities,
     kind: BackendKind,
 ) {
+    let summary = CapabilitySummary::of(capabilities);
     tracing::info!(
-        backend = kind.as_str(),
+        backend = %kind.as_str(),
         provider = %provider.name,
         platform = %provider.platform,
+        kernel_version = %provider.version,
         real_kernel = provider.real_kernel,
+        capabilities_total = summary.total,
+        capabilities_available = summary.available,
+        capabilities_failed = summary.failed,
+        capabilities_unsupported = summary.unsupported,
         "execution backend ready"
     );
     for (capability, state) in &capabilities.capabilities {
@@ -208,6 +232,12 @@ fn log_backend_summary(
             capability = %capability,
             state = state.as_str(),
             "platform capability"
+        );
+    }
+    if !summary.all_available() {
+        tracing::warn!(
+            degraded = %summary.degraded.join(", "),
+            "execution backend is degraded: requests requiring these capabilities are rejected with 422 (see /config for the same snapshot)"
         );
     }
 }
