@@ -203,7 +203,9 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 1. 跑全量测试（`fmt` + `clippy` + `test`）；
 2. 矩阵构建 `x86_64` 与 `aarch64` 两个静态二进制；
 3. 生成 `SHA256SUMS`；
-4. 创建/更新同名 GitHub Release，并把 `nsk-server-*-linux-musl` 与 `SHA256SUMS` 传上去。
+4. 创建/更新同名 GitHub Release，并把 `nsk-server-*-linux-musl` 与 `SHA256SUMS` 传上去；
+5. 部署到云服务器：上传并重启 x86_64 二进制，同时把 `web/index.html` **覆盖上传**到同一台机器的
+   `DEPLOY_REMOTE_WEB_PATH`（详见下一节）。
 
 ```bash
 git tag v0.1.0
@@ -230,6 +232,30 @@ curl -fsS http://127.0.0.1:5050/healthz
 - 进程不注册为服务：**机器重启或进程崩溃后不会自动拉起**，需要重新部署或手工启动；
 - PID / 日志在 `/tmp/nsk-server.{pid,log}`；重部署时 CI 按 `/proc/<pid>/exe` 精确找旧进程先停后起；
 - 想开机自启就只能另加 systemd unit / supervisor，这不属于当前流水线的行为。
+
+### 前端页面随 tag 一起发布
+
+`web/index.html` 是纯静态页面，与后端跑在同一台机器上，由流水线在**每次打 tag** 时一起上传：
+
+- 目标位置由仓库 Variable `DEPLOY_REMOTE_WEB_PATH` 指定，必须写成「绝对路径 + 文件名」，
+  例如 `/opt/rust-judge/web/index.html`；值不合法（相对路径、以 `/` 结尾、缺文件名）会在
+  部署前就报错退出，不会动线上文件；
+- **已存在即强制覆盖**：先 `scp` 到远端 `/tmp`，`install -m 0644` 到同目录的 `.next` 暂存文件，
+  校验 sha256 与本地一致后再 `mv -f` 原子替换——传坏了不会让线上出现半个页面，旧页面保持不变；
+- 首次发布时父目录不存在会自动 `install -d` 创建；权限走 `DEPLOY_SUDO`（默认 `sudo -n`），
+  目录属主是 root（如 `/var/www/html`）时也能写；
+- 不需要重启任何服务：nginx 之类直接读盘，刷新页面就是新版本；
+- 页面内容会做基本校验（存在、非空、含 `<html`），避免把空文件或错误文件推上线。
+
+手工做同样的事：
+
+```bash
+scp web/index.html user@server:/tmp/index.html
+ssh user@server 'sudo -n install -d -m 0755 /opt/rust-judge/web \
+  && sudo -n install -m 0644 /tmp/index.html /opt/rust-judge/web/index.html'
+```
+
+部署相关的 Secrets / Variables 全表见 `.github/workflows/ci.yml` 中 `deploy` job 的注释。
 
 上线后先看 `GET /config` 的 `capabilities`，它决定 `/run` 能不能真的跑起来：
 

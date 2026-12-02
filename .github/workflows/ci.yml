@@ -141,6 +141,7 @@ jobs:
 
   # 打 tag 后部署到 x86_64 云服务器：**直接以二进制方式运行**，不注册 systemd unit，
   # 也不用 systemctl。进程用 nohup 脱离 SSH 会话，PID 与日志落在 /tmp。
+  # 同一次部署还会把仓库里的 web/index.html 覆盖上传到同一台机器上的静态目录。
   #
   # 鉴权：默认**关闭**——外部用户直接调用接口，不校验任何令牌。服务端本来就把
   # auth_token 当可选（未配置即放行），所以这里不传 NSK_AUTH_TOKEN 即可；
@@ -156,6 +157,8 @@ jobs:
   # 需要的 Variables：
   #   DEPLOY_PORT                 SSH 端口，默认 22
   #   DEPLOY_REMOTE_BINARY_PATH   远程二进制完整路径，如 /opt/rust-judge/nsk-server
+  #   DEPLOY_REMOTE_WEB_PATH      远端 index.html 完整路径，如 /opt/rust-judge/web/index.html
+  #                               （前端页面与后端同机部署，每次打 tag 覆盖上传）
   #   DEPLOY_BIND                 服务监听地址，默认 0.0.0.0:5050
   #   DEPLOY_RUN_ARGS             可选，附加命令行参数
   #   DEPLOY_SUDO                 sudo 前缀，默认 "sudo -n"；若以 root 登录且无 sudo，设为 "env"
@@ -172,6 +175,7 @@ jobs:
       DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
       DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
       DEPLOY_REMOTE_BINARY_PATH: ${{ vars.DEPLOY_REMOTE_BINARY_PATH }}
+      DEPLOY_REMOTE_WEB_PATH: ${{ vars.DEPLOY_REMOTE_WEB_PATH }}
       DEPLOY_BIND: ${{ vars.DEPLOY_BIND || '0.0.0.0:5050' }}
       DEPLOY_RUN_ARGS: ${{ vars.DEPLOY_RUN_ARGS }}
       DEPLOY_SUDO: ${{ vars.DEPLOY_SUDO || 'sudo -n' }}
@@ -184,11 +188,28 @@ jobs:
           : "${DEPLOY_USER:?请配置 Secret DEPLOY_USER}"
           : "${DEPLOY_SSH_KEY:?请配置 Secret DEPLOY_SSH_KEY}"
           : "${DEPLOY_REMOTE_BINARY_PATH:?请配置 Variable DEPLOY_REMOTE_BINARY_PATH}"
+          : "${DEPLOY_REMOTE_WEB_PATH:?请配置 Variable DEPLOY_REMOTE_WEB_PATH（远端 index.html 的完整路径）}"
           : "${DEPLOY_BIND:?请配置 Variable DEPLOY_BIND}"
           [[ "$DEPLOY_PORT" =~ ^[0-9]+$ ]] || {
             echo "DEPLOY_PORT 必须是数字" >&2
             exit 1
           }
+          # 远端页面路径必须是「绝对路径 + 文件名」，否则 dirname/basename 会算错目录。
+          [[ "$DEPLOY_REMOTE_WEB_PATH" == /* ]] || {
+            echo "DEPLOY_REMOTE_WEB_PATH 必须是绝对路径：$DEPLOY_REMOTE_WEB_PATH" >&2
+            exit 1
+          }
+          [[ "$DEPLOY_REMOTE_WEB_PATH" != */ ]] || {
+            echo "DEPLOY_REMOTE_WEB_PATH 必须指向具体文件名（不要以 / 结尾）" >&2
+            exit 1
+          }
+          case "${DEPLOY_REMOTE_WEB_PATH##*/}" in
+            *.*) ;;
+            *)
+              echo "DEPLOY_REMOTE_WEB_PATH 必须带文件名，如 /opt/rust-judge/web/index.html" >&2
+              exit 1
+              ;;
+          esac
           [[ "$DEPLOY_BIND" == *:* ]] || {
             echo "DEPLOY_BIND 必须是 IP:端口 形式" >&2
             exit 1
@@ -265,7 +286,7 @@ jobs:
           case "$sudo_prefix" in
             "sudo -n" | sudo | env | "") ;;
             *)
-              echo "DEPLOY_SUDO 不合法：$sudo_prefix（应为 \"sudo -n\" / sudo / env）" >&2
+              echo "DEPLOY_SUDO 不合法：${sudo_prefix}（应为 \"sudo -n\" / sudo / env）" >&2
               exit 1
               ;;
           esac
@@ -361,7 +382,85 @@ jobs:
             fi
             sleep 1
           done
-          echo "部署失败：$health_url 未就绪；进程日志（$log_file）：" >&2
+          echo "部署失败：$health_url 未就绪；进程日志（${log_file}）：" >&2
           tail -n 100 "$log_file" >&2 || true
           exit 1
+          REMOTE
+
+      # 前端页面与后端同机：把仓库里的 web/index.html 覆盖上传到 DEPLOY_REMOTE_WEB_PATH。
+      # 先落到远端 /tmp，再用 install + mv 原子替换——直接 scp 到目标路径的话，
+      # 浏览器/反向代理可能在写入过程中读到被截断的半个页面。
+      # 目标目录首次发布时可能不存在，用 install -d 建出来；已存在的文件强制覆盖。
+      # 静态文件由 nginx 之类直接读盘，不需要重启任何服务。
+      - name: 上传 web/index.html（强制覆盖）
+        run: |
+          set -euo pipefail
+          index=rust-judge/web/index.html
+          [[ -f "$index" ]] || {
+            echo "未找到 $index" >&2
+            exit 1
+          }
+          [[ -s "$index" ]] || {
+            echo "$index 是空文件" >&2
+            exit 1
+          }
+          if ! grep -qi '<html' "$index"; then
+            echo "$index 不像 HTML（找不到 <html 标签），拒绝覆盖线上页面" >&2
+            exit 1
+          fi
+          local_sum=$(sha256sum "$index" | awk '{print $1}')
+          echo "web/index.html size=$(wc -c < "$index") sha256=$local_sum"
+
+          remote_tmp="/tmp/nsk-web-index-${GITHUB_RUN_ID}"
+          scp -P "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$index" "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_tmp}"
+
+          # 同“上传二进制”那步：ssh 会把 argv 拼成命令串让远端 shell 重新分词，
+          # 用 %q 转义后才不会因为空值或空格导致位置参数错位。
+          remote_cmd=$(printf 'bash -s %q %q %q %q %q' \
+            "$remote_tmp" "$DEPLOY_REMOTE_WEB_PATH" "$DEPLOY_SUDO" "$local_sum" "$TAG")
+          ssh -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" "$remote_cmd" <<'REMOTE'
+          set -euo pipefail
+          tmp_path=$1
+          web_path=$2
+          sudo_prefix=$3
+          expected_sum=$4
+          tag=$5
+
+          if [[ ! -f "$tmp_path" ]]; then
+            echo "上传的临时文件不存在：$tmp_path" >&2
+            exit 1
+          fi
+          case "$sudo_prefix" in
+            "sudo -n" | sudo | env | "") ;;
+            *)
+              echo "DEPLOY_SUDO 不合法：${sudo_prefix}（应为 \"sudo -n\" / sudo / env）" >&2
+              exit 1
+              ;;
+          esac
+          if [[ -d "$web_path" ]]; then
+            echo "DEPLOY_REMOTE_WEB_PATH 指向目录：$web_path" >&2
+            exit 1
+          fi
+          command -v sha256sum >/dev/null 2>&1 || {
+            echo "远端缺少 sha256sum，无法校验上传结果" >&2
+            exit 1
+          }
+
+          # 首次发布时父目录可能不存在；install 本身就覆盖已有文件，-m 0644 保证 Web 服务可读。
+          ${sudo_prefix} install -d -m 0755 "$(dirname "$web_path")"
+          ${sudo_prefix} install -m 0644 "$tmp_path" "${web_path}.next"
+          rm -f "$tmp_path"
+
+          # 先校验暂存文件、再 mv 上线：传坏了就保留线上旧页面，不让半个文件对外可见。
+          staged_sum=$(sha256sum "${web_path}.next" | awk '{print $1}')
+          if [[ "$staged_sum" != "$expected_sum" ]]; then
+            echo "校验失败：暂存文件 sha256=${staged_sum}，本地 sha256=${expected_sum}（线上文件未改动）" >&2
+            ${sudo_prefix} rm -f "${web_path}.next"
+            exit 1
+          fi
+
+          ${sudo_prefix} mv -f "${web_path}.next" "$web_path"
+          echo "deployed web/index.html ($tag) -> $web_path; sha256=${staged_sum}"
           REMOTE
