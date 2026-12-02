@@ -281,7 +281,7 @@ nsk-judge → nsk-file-store
 | `output_limit_bytes` | u64 | 输出上限 |
 | `copy_in` | map | 目标路径 → 内容或 `fileId` |
 | `copy_out` | string[] | 执行后从工作区读回的文件 |
-| `copy_out_cached` | string[] | 读回并存入 file store，返回 `fileId` |
+| `copy_out_cached` | string[] | 读回并存入 file store，返回 `fileId`（内容不回传 `files`） |
 
 ### 5.3 `/run` 响应
 
@@ -399,7 +399,8 @@ copyIn 请求项
 
 copyOut 请求项
   ├─ 从 workspace 读取 → 放入响应 files
-  └─ copy_out_cached → 写入 file store → 放入响应 file_ids
+  └─ copy_out_cached → 写入 file store → 放入响应 file_ids（内容不再回传 files；
+     同路径同时出现在 copy_out 时，按 copy_out 回内容）
 ```
 
 路径安全：拒绝绝对路径、`..`、符号链接逃逸；`workspace_root.join(rel)` 后必须 `canonicalize()` 且仍在 root 内。

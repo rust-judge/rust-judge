@@ -90,6 +90,58 @@ const DIAG_RELAX_STRIPPED: &str = "NSK1215";
 /// `relax_unsupported` 传导：无法识别的能力键（镜像漂移的信号）。
 const DIAG_RELAX_UNKNOWN: &str = "NSK1216";
 
+/// 预热时每个工具链跑的命令：编译 + 链接一个空程序。
+///
+/// 冷启动的代价**不在 CPU**。线上实测（腾讯云 2 vCPU / 3.6 GB / 云硬盘）：
+/// `rustc -O` 第一次 `real 3.51s`、`user+sys` 只有 0.20s——95% 的时间是
+/// 等磁盘把 `rustc` 本体、sysroot 的 rlib、`cc1plus`、libstdc++ 头文件
+/// 读进 page cache。g++ 同理（浏览器实测 6.58s vs 热态的 0.34s）。
+///
+/// 所以预热只做一件事：把「编译+链接」这条路走一遍，让内核、链接器和
+/// 头文件都进内存。解释型语言也要跑，因为它们同样只有冷/热两个态。
+const WARMUP_SCRIPTS: &[(&str, &str)] = &[
+    (
+        "g++",
+        "printf 'int main(){return 0;}' | g++ -O2 -x c++ - -o w",
+    ),
+    (
+        "gcc",
+        "printf 'int main(void){return 0;}' | gcc -O2 -x c - -o w",
+    ),
+    ("rustc", "printf 'fn main(){}' | rustc -O - -o w"),
+    ("python3", "python3 -c pass"),
+    ("node", "node -e 0"),
+];
+
+/// 单个工具链的预热结果。
+///
+/// 预热是**性能优化，不是能力**：失败只写日志，绝不阻塞启动，也绝不
+/// 让服务进入降级态——对应语言该有的行为（包括缺 g++ 时的 422/编译失败）
+/// 完全不变。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WarmupOutcome {
+    /// 编译+链接走通，工具链已在 page cache 里。
+    Warmed,
+    /// 宿主没装这个工具链（`/bin/sh` 的 127）。
+    ///
+    /// 这不是预热失败：装有 JavaScript 却没有 node 的宿主本来就跑不了 JS，
+    /// 预热没必要把它报成异常，只记一条「跳过」。
+    NotInstalled,
+    /// 其它失败（权限、限额、内核拒绝……）。
+    Failed(String),
+}
+
+/// 一个工具链的预热报告。
+#[derive(Debug, Clone)]
+pub struct WarmupReport {
+    /// 工具链名字（即 [`WARMUP_SCRIPTS`] 的第一项）。
+    pub toolchain: &'static str,
+    /// 从建沙箱到回收的总耗时（正是用户视角的「第一次运行」）。
+    pub elapsed: Duration,
+    /// 结果。
+    pub outcome: WarmupOutcome,
+}
+
 /// 后端配置。
 #[derive(Debug, Clone)]
 pub struct NskBackendConfig {
@@ -100,6 +152,11 @@ pub struct NskBackendConfig {
     pub workspace_base: Option<PathBuf>,
     /// 取消信号轮询间隔。
     pub cancel_poll_interval: Duration,
+    /// 启动后是否在后台预热工具链（见 [`NskBackend::warm_toolchains`]）。
+    ///
+    /// 默认开启：把冷启动的磁盘读成本挪到服务启动时。关掉它（`NSK_WARMUP=0`
+    /// 或 `--no-warmup`）会让每一次「切到某个久未使用的语言」重新付这笔钱。
+    pub warmup: bool,
 }
 
 impl Default for NskBackendConfig {
@@ -107,6 +164,7 @@ impl Default for NskBackendConfig {
         Self {
             workspace_base: None,
             cancel_poll_interval: DEFAULT_CANCEL_POLL,
+            warmup: true,
         }
     }
 }
@@ -243,6 +301,41 @@ impl NskBackend {
     fn workspace_root(&self, id: &SandboxId) -> PathBuf {
         self.workspace_base
             .join(format!("{}{}", self.workspace.prefix, id.short()))
+    }
+
+    /// 预热工具链：逐个跑一遍 [`WARMUP_SCRIPTS`]，把编译器、链接器与标准库
+    /// 读进 page cache。
+    ///
+    /// 三点设计取舍：
+    ///
+    /// - **串行**：预热在启动期，用户还不在；并发冷读只会让云盘更慢。
+    /// - **不走编排层**：不经过 `Executor` 的并发信号量，避免预热挤掉真实请求，
+    ///   也避免为了预热去伪造一次「用户请求」。
+    /// - **只报告不失败**：返回结果交给启动流程打日志，失败就是一条 WARN。
+    pub async fn warm_toolchains(&self) -> Vec<WarmupReport> {
+        let mut reports = Vec::with_capacity(WARMUP_SCRIPTS.len());
+        for (toolchain, script) in WARMUP_SCRIPTS {
+            let started = std::time::Instant::now();
+            let outcome = self
+                .execute_sandbox(warmup_spec(script), CancelToken::new())
+                .await;
+            let result = match outcome {
+                Ok(outcome) => match outcome.exit_status {
+                    Some(0) => WarmupOutcome::Warmed,
+                    // 127 = sh 没找到命令：宿主没装这个工具链，跳过即可。
+                    Some(127) => WarmupOutcome::NotInstalled,
+                    Some(code) => WarmupOutcome::Failed(format!("exited with status {code}")),
+                    None => WarmupOutcome::Failed("exited without an exit status".to_string()),
+                },
+                Err(err) => WarmupOutcome::Failed(err.to_string()),
+            };
+            reports.push(WarmupReport {
+                toolchain,
+                elapsed: started.elapsed(),
+                outcome: result,
+            });
+        }
+        reports
     }
 
     async fn execute_sandbox(
@@ -399,6 +492,45 @@ struct Planned {
     copy_out: Vec<String>,
     /// 映射阶段的诊断（限额钳制等），必须透传给响应。
     diagnostics: Vec<Diagnostic>,
+}
+
+/// 预热的执行规格：`/bin/sh -c <script>`，限额给足（预热的是 I/O 不是算力）。
+///
+/// 与真实请求一样走 `/bin/sh -c`，而不是直接 spawn `g++`：这样预热命中
+/// 的路径（shell 解析 PATH、内核建工作区、链接器落盘）与用户请求逐字节相同，
+/// 不会出现「预热到了但用户那条路仍然是冷的」。
+fn warmup_spec(script: &str) -> SandboxSpec {
+    const SECS_20: u64 = 20 * 1_000_000_000;
+    // 内核不变量：combined >= max(stdout, stderr)，resources.max_output_bytes >= combined。
+    const STREAM_LIMIT: u64 = 128 * 1024;
+
+    SandboxSpec {
+        executable: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), script.to_string()],
+        env: Vec::new(),
+        working_directory: None,
+        stdin: judge::StdinSpec::Closed,
+        limits: judge::ResourceLimits {
+            cpu_time_ns: Some(SECS_20),
+            wall_time_ns: Some(SECS_20),
+            memory_bytes: Some(1024 * 1024 * 1024),
+            max_processes: Some(64),
+            cpu_rate_limit_milli: None,
+            max_file_size_bytes: None,
+            max_disk_bytes: None,
+            max_output_bytes: Some(STREAM_LIMIT),
+        },
+        output: judge::OutputPolicy {
+            max_stdout_bytes: STREAM_LIMIT,
+            max_stderr_bytes: STREAM_LIMIT,
+            combined_limit_bytes: STREAM_LIMIT,
+            terminate_on_limit: true,
+        },
+        network: judge::NetworkPolicy::Disabled,
+        copy_in: BTreeMap::new(),
+        copy_out: Vec::new(),
+        relaxed_capabilities: Vec::new(),
+    }
 }
 
 /// 把服务层 `SandboxSpec` 映射成内核 spec。
@@ -1405,6 +1537,34 @@ mod tests {
         ),
         (CoreStatus::InternalError, SandboxStatus::InternalError),
     ];
+
+    /// 预热规格必须满足内核的策略不变量。
+    ///
+    /// 这些关系一旦写错，预热会以 `PolicyValidation` 失败——而预热失败只留一条
+    /// WARN，很容易被忽略，结果是「以为预热了其实没有」。把关系式钉在测试里。
+    #[test]
+    fn warmup_spec_satisfies_the_kernel_invariants() {
+        let planned = plan_request(
+            warmup_spec("printf 'int main(){return 0;}' | g++ -O2 -x c++ - -o w"),
+            SandboxId::new(),
+            &workspace_root(),
+            false,
+        )
+        .expect("warmup spec must plan");
+
+        // 交给内核自己的校验器判定：手抄不变量容易漏项，而预热失败只留 WARN，
+        // 漏掉的那一项会安静地让预热失效。
+        nsk_policy::validate::validate_spec(&planned.spec)
+            .expect("the kernel must accept the warmup spec");
+
+        // 与真实请求同一条 /bin/sh -c 路径：否则预热命中的路径和用户请求不同，
+        // 会出现「预热到了但用户那条路还是冷的」。
+        assert_eq!(planned.spec.command.executable, PathBuf::from("/bin/sh"));
+        assert_eq!(planned.spec.command.args.len(), 2);
+        assert!(matches!(planned.spec.command.stdin, CoreStdin::Closed));
+        assert!(planned.copy_in.is_empty());
+        assert!(planned.copy_out.is_empty());
+    }
 
     #[test]
     fn maps_every_kernel_status() {

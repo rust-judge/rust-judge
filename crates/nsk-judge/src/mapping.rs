@@ -378,12 +378,17 @@ fn unique_paths(input: &[String], field: &str) -> Result<Vec<String>, JudgeError
 /// 把执行结果映射为响应。
 ///
 /// `requested_copy_out` 用来判定“声明了却没读到”的 `File Error`；
+/// `cached_outputs` 是 `copy_out_cached` 的路径清单：这些文件的内容已经
+/// 以 `fileId` 的形式返回，**不再重复放回 `files`**——否则一份 24 kB 的
+/// 产物会被 base64 回传一次，白占带宽和一次序列化，而调用方根本不用它。
+/// 同一个路径若同时出现在 `copy_out` 里，仍按 `copy_out` 的语义回内容。
 /// `extra_diagnostics` 承载映射/能力阶段累积的诊断，不会被丢弃。
 pub fn build_response(
     request_id: Option<String>,
     outcome: SandboxOutcome,
     file_ids: BTreeMap<String, String>,
     requested_copy_out: &[String],
+    cached_outputs: &[String],
     mode: VerdictMode,
     extra_diagnostics: Vec<Diagnostic>,
 ) -> RunResponse {
@@ -415,6 +420,12 @@ pub fn build_response(
 
     let mut files = BTreeMap::new();
     for (name, bytes) in &outcome.files {
+        // `copy_out_cached` 的产物已经由 fileId 代表，不重复回传内容。
+        if cached_outputs.iter().any(|path| path == name)
+            && !requested_copy_out.iter().any(|path| path == name)
+        {
+            continue;
+        }
         match std::str::from_utf8(bytes) {
             Ok(text) => {
                 files.insert(name.clone(), text.to_string());
@@ -680,6 +691,7 @@ mod tests {
             outcome,
             BTreeMap::new(),
             &["stdout".to_string(), "a".to_string()],
+            &[],
             VerdictMode::Extended,
             Vec::new(),
         );
@@ -697,10 +709,76 @@ mod tests {
             outcome,
             BTreeMap::new(),
             &[],
+            &[],
             VerdictMode::Extended,
             Vec::new(),
         );
         assert_eq!(response.files.get("bin").map(String::as_str), Some("/wA="));
         assert!(response.diagnostics.iter().any(|d| d.code == "NSK1300"));
+    }
+
+    /// `copy_out_cached` 的产物只以 fileId 提供，不再把内容 base64 回传。
+    ///
+    /// 一次 C++ 编译的产物约 24 kB，回传内容等于每次编译白跑 24 kB 带宽，
+    /// 而且调用方只用 fileId。这里同时断言**没有**触发 `NSK1300`——
+    /// 被跳过的文件不是「非 UTF-8 文件」，不该产生诊断。
+    #[test]
+    fn cached_outputs_are_not_copied_into_files() {
+        let mut outcome = SandboxOutcome::new(SandboxStatus::Success, Some(0));
+        outcome.files.insert("stdout".to_string(), b"ok".to_vec());
+        outcome
+            .files
+            .insert("a".to_string(), vec![0x7f, b'E', b'L', b'F']);
+
+        let response = build_response(
+            Some("req-1".to_string()),
+            outcome,
+            BTreeMap::from([("a".to_string(), "KJR6M2YYE11K3NTK".to_string())]),
+            &["stdout".to_string()],
+            &["a".to_string()],
+            VerdictMode::Extended,
+            Vec::new(),
+        );
+
+        assert_eq!(response.verdict, "Accepted");
+        assert_eq!(response.files.get("stdout").map(String::as_str), Some("ok"));
+        assert!(
+            !response.files.contains_key("a"),
+            "cached artifact must only be referenced by fileId"
+        );
+        assert_eq!(
+            response.file_ids.get("a").map(String::as_str),
+            Some("KJR6M2YYE11K3NTK")
+        );
+        assert!(
+            !response.diagnostics.iter().any(|d| d.code == "NSK1300"),
+            "skipping a cached file is not a non-UTF-8 event"
+        );
+    }
+
+    /// 同一路径既在 `copy_out` 又在 `copy_out_cached` 里时，显式的 `copy_out`
+    /// 语义优先——调用方明确要了内容，就不能只给 fileId。
+    #[test]
+    fn copy_out_wins_over_caching_for_the_same_path() {
+        let mut outcome = SandboxOutcome::new(SandboxStatus::Success, Some(0));
+        outcome
+            .files
+            .insert("a".to_string(), b"binary-ish".to_vec());
+
+        let response = build_response(
+            None,
+            outcome,
+            BTreeMap::from([("a".to_string(), "ID".to_string())]),
+            &["a".to_string()],
+            &["a".to_string()],
+            VerdictMode::Extended,
+            Vec::new(),
+        );
+
+        assert_eq!(
+            response.files.get("a").map(String::as_str),
+            Some("binary-ish")
+        );
+        assert_eq!(response.file_ids.get("a").map(String::as_str), Some("ID"));
     }
 }

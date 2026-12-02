@@ -235,6 +235,8 @@ if [[ $REAL -eq 0 ]]; then
   printf '  SKIP fileId 复用（mock 后端不会产出文件）\n'
 elif [[ -n "$FID" ]]; then
   ok "拿到 out.txt 的 fileId（${FID}）"
+  # copy_out_cached 的内容只以 fileId 提供，不再 base64 回传到 files。
+  out_eq "cached 内容不回传 files" "" "$(jq -r '.files["out.txt"] // empty' <<<"$body")"
   printf '{"request_id":"smoke-reuse","cmd":[{"args":["/bin/cat","x"],"copy_in":{"x":{"file_id":"%s"}},"copy_out":["stdout"],"cpu_limit_ns":1000000000,"wall_time_ns":5000000000,"memory_limit_bytes":268435456,"process_limit":16}]}' "$FID" >"$TMP/reuse.json"
   run_case "POST /api/run 用 fileId 复用" "$TMP/reuse.json"
   out_eq "stdout=cached" cached "$(jq -r '.files.stdout // empty' <<<"$body" | tr -d '\r\n')"

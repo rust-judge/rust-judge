@@ -38,6 +38,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+# 用内核自己的校验器断言「预热规格是内核会接受的规格」，而不是手抄一遍不变量。
+nsk-policy.workspace = true
 tower.workspace = true
 
 # 仅 Linux 集成测试用：构造"缺隔离机制"的 provider，验证 422 是预检拒绝。

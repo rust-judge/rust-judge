@@ -184,6 +184,7 @@ impl Executor {
             outcome,
             file_ids,
             &prepared.copy_out,
+            &prepared.copy_out_cached,
             self.config.verdict_mode,
             diagnostics,
         ))

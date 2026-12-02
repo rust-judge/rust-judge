@@ -345,14 +345,40 @@ curl -s -X POST localhost:5050/api/run \
   "time_ns": 1000000,
   "memory_bytes": 1048576,
   "wall_time_ns": 1200000,
-  "files": { "out.bin": "mock:out.bin\n", "stderr": "", "stdout": "3\n" },
+  "files": { "stderr": "", "stdout": "3\n" },
   "file_ids": { "out.bin": "KT026KJGF7C3K1RQ" },
   "diagnostics": []
 }
 ```
 
-> 上面的响应示例来自桩后端（`--backend mock`）：`files.out.bin` 是脚本化内容，
-> 真实内核执行时这里才是程序的实际产物。
+> 上面的响应示例来自桩后端（`--backend mock`）。`copy_out_cached` 的文件
+> **只体现在 `file_ids` 里**，不会再被 base64 塞进 `files`——调用方要内容就去
+> `GET /api/file/{file_id}`。一次 C++ 编译的产物约 24 kB，回传一份纯属浪费带宽和
+> 一次序列化。同一路径若同时出现在 `copy_out` 和 `copy_out_cached` 里，按
+> `copy_out` 的语义回内容（显式要求优先）。
+
+### 工具链预热（首次运行不再慢）
+
+服务启动后会在后台把 g++ / gcc / rustc / python3 / node 各跑一次「编译 + 链接
+空程序」。原因很具体：云上冷启动的瓶颈**不是 CPU**——实测 `rustc -O` 第一次
+`real 3.51s`，而 `user+sys` 只有 `0.20s`，95% 的时间是在等云盘把编译器、
+sysroot 的 rlib、`cc1plus`、libstdc++ 头文件读进 page cache。预热把这笔一次性
+成本挪到启动时，用户第一次「切到某个语言」就是热的。
+
+预热是**优化，不是能力**：宿主没装某个工具链（`/bin/sh` 返回 127）记一条 INFO
+跳过，其它失败记 WARN，两种都不阻塞启动、不占请求的并发预算；该语言原有的语义
+（编译失败 / 422）完全不变。预热规格由内核自己的校验器在单测里把关
+（`warmup_spec_satisfies_the_kernel_invariants`），不会出现「配置写错了、
+预热安静地失效」。
+
+```bash
+journalctl -u nsk-server | grep 'toolchain warm'
+# toolchain=g++      elapsed_ms=612  "toolchain warmed"
+# toolchain=node     elapsed_ms=3    "toolchain not installed on this host; warmup skipped"
+```
+
+关掉它用 `--no-warmup` 或 `NSK_WARMUP=0`，代价是每次切到久未使用的语言都要
+重新付这笔磁盘读成本。
 
 ### 文件缓存闭环
 
@@ -535,6 +561,7 @@ cargo test -p nsk-server --features linux-integration
 | | `NSK_FILE_TTL_SECS` | `1800` | 缓存 TTL |
 | | `NSK_REQUEST_TIMEOUT_SECS` | `30` | 服务层保护性超时 |
 | `--allow-relax-unsupported` | `NSK_ALLOW_RELAX_UNSUPPORTED` | `false` | 允许请求摘除不支持的能力（每次降级都写诊断，且摘除会传导到内核策略） |
+| `--no-warmup` | `NSK_WARMUP` | 预热开启（`NSK_WARMUP=0` 关闭） | 启动后在后台预热 g++/gcc/rustc/python3/node，消除首次运行的冷读；失败只 WARN |
 | `--verdict-mode` | `NSK_VERDICT_MODE` | `extended` | `extended` 或 `go-judge`（后者折叠 NSK 独有状态） |
 | | `RUST_LOG` | `info,tower_http=warn` | 日志级别 |
 

@@ -158,6 +158,11 @@ pub struct ServerConfig {
     pub request_timeout: Duration,
     /// 是否允许请求摘除不支持的能力要求。
     pub allow_relax_unsupported: bool,
+    /// 启动后是否在后台预热工具链（见 `NskBackend::warm_toolchains`）。
+    ///
+    /// 预热把「编译器/标准库从云盘读进 page cache」的冷启动成本从用户第一次
+    /// 切到某语言，挪到服务启动时。它不影响任何能力判定，失败只 WARN。
+    pub warmup: bool,
     /// verdict 输出口径。
     pub verdict_mode: VerdictMode,
 }
@@ -179,6 +184,7 @@ impl Default for ServerConfig {
             sweep_interval: Duration::from_secs(60),
             request_timeout: Duration::from_secs(30),
             allow_relax_unsupported: false,
+            warmup: true,
             verdict_mode: VerdictMode::Extended,
         }
     }
@@ -238,6 +244,9 @@ impl ServerConfig {
         if let Ok(value) = std::env::var("NSK_ALLOW_RELAX_UNSUPPORTED") {
             config.allow_relax_unsupported = parse_bool("NSK_ALLOW_RELAX_UNSUPPORTED", &value)?;
         }
+        if let Ok(value) = std::env::var("NSK_WARMUP") {
+            config.warmup = parse_bool("NSK_WARMUP", &value)?;
+        }
         if let Ok(value) = std::env::var("NSK_VERDICT_MODE") {
             config.verdict_mode = match value.as_str() {
                 "extended" => VerdictMode::Extended,
@@ -291,6 +300,9 @@ impl ServerConfig {
                 }
                 "--allow-relax-unsupported" => {
                     self.allow_relax_unsupported = true;
+                }
+                "--no-warmup" => {
+                    self.warmup = false;
                 }
                 "--verdict-mode" => {
                     let value = next_value(args, &mut index, arg)?;
@@ -372,6 +384,7 @@ OPTIONS:
     -p, --parallelism <N>         并发执行预算，默认 8
         --workspace-base <DIR>    沙箱工作区基准目录，默认 <tmp>/nsk-workspaces
         --allow-relax-unsupported 允许请求摘除本平台不支持的能力要求
+        --no-warmup               启动后不预热工具链（默认预热，用于消除首次运行的冷读）
         --verdict-mode <MODE>     extended（默认）或 go-judge
     -h, --help                    显示帮助
     -V, --version                 显示版本
@@ -380,7 +393,7 @@ OPTIONS:
     NSK_BACKEND, NSK_BIND, NSK_AUTH_TOKEN, NSK_CORS_ORIGINS, NSK_WORKSPACE_BASE, NSK_MAX_BODY_BYTES, NSK_MAX_PARALLELISM,
     NSK_MAX_OUTPUT_BYTES, NSK_MAX_FILE_BYTES, NSK_FILE_STORE_BYTES,
     NSK_FILE_TTL_SECS, NSK_REQUEST_TIMEOUT_SECS, NSK_ALLOW_RELAX_UNSUPPORTED,
-    NSK_VERDICT_MODE, RUST_LOG
+    NSK_WARMUP, NSK_VERDICT_MODE, RUST_LOG
 "
     }
 }
@@ -434,7 +447,18 @@ mod tests {
         assert_eq!(config.max_parallelism, 8);
         assert!(config.auth_token.is_none());
         assert!(!config.allow_relax_unsupported);
+        // 预热默认开：它只影响首次运行快慢，不改变任何能力语义。
+        assert!(config.warmup, "toolchain warmup must default to on");
         assert_eq!(config.verdict_mode, VerdictMode::Extended);
+    }
+
+    #[test]
+    fn warmup_can_be_disabled_by_flag() {
+        let mut config = ServerConfig::default();
+        config
+            .apply_args(&["--no-warmup".to_string()])
+            .expect("--no-warmup is a valid flag");
+        assert!(!config.warmup);
     }
 
     #[test]

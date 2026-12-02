@@ -20,6 +20,7 @@ nsk-judge = { path = "crates/nsk-judge" }
 # NSK 内核（独立仓库，默认与本项目同级检出：../erustcn）。
 # 服务层只调用它的公共 API，不修改内核；见 README「接入真实内核」。
 nsk-core = { path = "../erustcn/crates/nsk-core" }
+nsk-policy = { path = "../erustcn/crates/nsk-policy" }
 nsk-runtime = { path = "../erustcn/crates/nsk-runtime" }
 nsk-provider = { path = "../erustcn/crates/nsk-provider" }
 nsk-provider-linux = { path = "../erustcn/crates/nsk-provider-linux" }

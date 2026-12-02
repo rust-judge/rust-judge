@@ -23,7 +23,7 @@ pub mod nsk;
 
 use std::collections::BTreeMap;
 
-pub use nsk::{NskBackend, NskBackendConfig};
+pub use nsk::{NskBackend, NskBackendConfig, WarmupOutcome, WarmupReport};
 
 use nsk_judge::backend::ProviderInfo;
 use nsk_judge::types::{CapabilityState, PlatformCapabilities};

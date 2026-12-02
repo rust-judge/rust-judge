@@ -479,6 +479,7 @@ dependencies = [
  "nsk-core",
  "nsk-file-store",
  "nsk-judge",
+ "nsk-policy",
  "nsk-provider",
  "nsk-provider-linux",
  "nsk-runtime",

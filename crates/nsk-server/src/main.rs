@@ -8,7 +8,7 @@ use std::time::Duration;
 use nsk_judge::backend::ExecutorBackend;
 use nsk_judge::mock::MockBackend;
 use nsk_server::backend::{
-    ensure_backend_is_honest, CapabilitySummary, NskBackend, NskBackendConfig,
+    ensure_backend_is_honest, CapabilitySummary, NskBackend, NskBackendConfig, WarmupOutcome,
 };
 use nsk_server::config::BackendKind;
 use nsk_server::{router, AppState, ServerConfig};
@@ -185,10 +185,17 @@ async fn build_backend(config: &ServerConfig) -> Result<Arc<dyn ExecutorBackend>
         BackendKind::Nsk => {
             let kernel_config = NskBackendConfig {
                 workspace_base: config.workspace_base.clone(),
+                warmup: config.warmup,
                 ..NskBackendConfig::default()
             };
-            match NskBackend::from_config(kernel_config).await {
-                Ok(backend) => Ok(Arc::new(backend)),
+            match NskBackend::from_config(kernel_config.clone()).await {
+                Ok(backend) => {
+                    let backend = Arc::new(backend);
+                    if kernel_config.warmup {
+                        spawn_warmup(Arc::clone(&backend));
+                    }
+                    Ok(backend)
+                }
                 Err(err) => Err(format!(
                     "failed to start the NSK backend: {err}. The kernel must be usable on this host \
                      (Linux: delegated cgroup v2 + bubblewrap). Use NSK_BACKEND=mock only if you \
@@ -197,6 +204,38 @@ async fn build_backend(config: &ServerConfig) -> Result<Arc<dyn ExecutorBackend>
             }
         }
     }
+}
+
+/// 后台预热工具链。
+///
+/// 冷启动实测：`rustc -O` 第一次 `real 3.51s` 但 `user+sys` 只有 0.20s——
+/// 慢的是云盘把编译器与标准库读进内存。预热把这笔成本挪到启动后立刻执行，
+/// 用户点「运行」时工具链已经是热的。
+///
+/// 失败只 WARN：预热是优化，不是能力。缺 g++ 的宿主照样按原有语义拒绝请求。
+fn spawn_warmup(backend: Arc<NskBackend>) {
+    tokio::spawn(async move {
+        tracing::info!("warming toolchains in the background");
+        for report in backend.warm_toolchains().await {
+            let elapsed_ms = report.elapsed.as_millis() as u64;
+            match report.outcome {
+                WarmupOutcome::Warmed => {
+                    tracing::info!(toolchain = report.toolchain, elapsed_ms, "toolchain warmed")
+                }
+                WarmupOutcome::NotInstalled => tracing::info!(
+                    toolchain = report.toolchain,
+                    elapsed_ms,
+                    "toolchain not installed on this host; warmup skipped"
+                ),
+                WarmupOutcome::Failed(error) => tracing::warn!(
+                    toolchain = report.toolchain,
+                    elapsed_ms,
+                    %error,
+                    "toolchain warmup failed; the first run of this language may be slow"
+                ),
+            }
+        }
+    });
 }
 
 /// 启动时打印 provider、平台与能力摘要（P0-4 定下的形态）。
