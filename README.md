@@ -191,7 +191,7 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 - `gcc-c++` 默认不装，`g++`/`c++` 根本不存在；判 C++ 要 `sudo dnf install -y gcc-c++`。
 
 上面两条在 Fedora 43 上实测已解决：`gcc` 与 `g++`（`-std=c++17`）编译运行均返回 `verdict=Accepted`，
-`dev/smoke/curl-tests.sh` 对着线上实例 33 项全通。
+`dev/smoke/curl-tests.sh` 对着线上实例 34 项全通。
 
 根治办法在内核侧：把 `/etc/alternatives` 加进 `SystemMountSet::readonly_roots`（`nsk-provider-linux/src/mount.rs`），
 所有 alternatives 管理的工具就不会再断链；这属于 NSK 仓库的改动，需要重编内核后随二进制一起升级。
