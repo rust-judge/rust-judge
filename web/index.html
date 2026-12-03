@@ -1602,6 +1602,18 @@
     if (err && err.name === "ApiError") {
       return { kind: "api", title: err.title, message: err.message, code: err.code, diagnostics: err.diagnostics };
     }
+    // 脚本自身的 TypeError / ReferenceError 等不是传输失败。以前这类异常会
+    // 统一落到下面的 network 分支，页面便谎报“无法连接执行服务”，把真正
+    // 的前端 bug 藏起来（例如无需编译的语言误读 compileResp.file_ids）。
+    if (err instanceof TypeError || err instanceof ReferenceError ||
+        err instanceof SyntaxError || err instanceof RangeError) {
+      return {
+        kind: "frontend",
+        title: "前端脚本异常",
+        message: "页面脚本抛出 " + (err.name || "Error") + "：" + (err.message || String(err)) +
+          "。这是页面代码问题，不是执行服务不可达。"
+      };
+    }
     return {
       kind: "network",
       title: "无法连接执行服务",
@@ -1959,10 +1971,15 @@
     }
 
     return chain.then(function () {
-      var fileId = reuse ? compileCache[langKey].fileId : compileResp.file_ids.a;
-      var copyIn = lang.compile
-        ? { a: { fileId: fileId } }
-        : toCopyIn(lang.file, code);
+      // 只有编译型语言才有编译产物；Python / JavaScript 的 compileResp 是 null，
+      // 不能在 lang.compile 判断之外读它的 file_ids，否则会被误报成 NETWORK。
+      var copyIn;
+      if (lang.compile) {
+        var fileId = reuse ? compileCache[langKey].fileId : compileResp.file_ids.a;
+        copyIn = { a: { fileId: fileId } };
+      } else {
+        copyIn = toCopyIn(lang.file, code);
+      }
 
       return postRun(buildPayload({
         requestId: requestId + "-r",
@@ -2264,6 +2281,7 @@
   function errorChip(c) {
     if (c.code) return c.code;
     if (c.kind === "network") return "NETWORK";
+    if (c.kind === "frontend") return "FRONTEND";
     if (c.kind === "timeout") return "TIMEOUT";
     return "ERROR";
   }
