@@ -109,6 +109,16 @@ const WARMUP_SCRIPTS: &[(&str, &str)] = &[
         "printf 'int main(void){return 0;}' | gcc -O2 -x c - -o w",
     ),
     ("rustc", "printf 'fn main(){}' | rustc -O - -o w"),
+    // 沙箱不挂载 $HOME：与前端 compile 命令一样显式给出绝对 GOCACHE。
+    (
+        "go",
+        "printf 'package main\\nfunc main(){}\\n' > w.go && GOCACHE=/tmp/nsk-go-build GO111MODULE=off go build -o w w.go",
+    ),
+    // 与前端同一条 javac → jar → java 路径，把 JVM 启动也一并预热。
+    (
+        "javac",
+        "printf 'public class Main{public static void main(String[] a){}}' > Main.java && mkdir -p classes && javac --release 27 -encoding UTF-8 -d classes Main.java && (cd classes && jar cfe ../a Main .) && java -jar a",
+    ),
     ("python3", "python3 -c pass"),
     ("node", "node -e 0"),
 ];

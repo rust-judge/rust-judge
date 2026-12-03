@@ -196,6 +196,29 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 根治办法在内核侧：把 `/etc/alternatives` 加进 `SystemMountSet::readonly_roots`（`nsk-provider-linux/src/mount.rs`），
 所有 alternatives 管理的工具就不会再断链；这属于 NSK 仓库的改动，需要重编内核后随二进制一起升级。
 
+### 前端支持的语言与宿主工具链
+
+`web/index.html` 的语言下拉框内置 7 种语言。新增的 Go / Java 按最新稳定版对齐：
+
+| 语言 | 版本标签 | 源文件 | 编译 / 运行依赖 |
+| --- | --- | --- | --- |
+| C++ | C++ 17 | `main.cpp` | `g++`（`-std=c++17`） |
+| C | C 11 | `main.c` | `gcc`（`-std=c11`） |
+| Go | Go 1.27 | `main.go` | `go`（单文件编译，显式 `GOCACHE=/tmp/nsk-go-build`） |
+| Java | Java 27 | `Main.java` | JDK 27 的 `javac` / `jar` / `java`（`--release 27`） |
+| Python | Python 3 | `main.py` | `python3` |
+| Rust | Rust 2021 | `main.rs` | `rustc`（`--edition 2021`） |
+| JavaScript | Node | `main.js` | `node` |
+
+编译型语言统一走「编译 → 缓存产物 `a` → 用 `fileId` 二次运行」两段请求，汇报的耗时/内存只属于
+被测程序：Go 产出二进制，Java 把 class 打成 `a` 这个 jar 后用 `java -jar a` 运行。
+
+宿主必须把工具链装在沙箱可见的 `PATH` 里（`/usr/bin` 或 `/usr/local/bin`；`~/.cargo/bin` 这类
+用户目录不挂载）。Java 要求 JDK 27：版本更低时编译会报 `release version 27 not supported`，
+需要安装 JDK 27，或同步修改 `web/index.html` 与 `WARMUP_SCRIPTS` 里的 `--release` 参数。
+服务启动后会在后台预热上述工具链；日志里的 `toolchain not installed` 表示宿主缺该工具链，
+对应用例会按原有语义失败（编译失败 / `422`），不会被静默降级。
+
 ### Tag 自动发布
 
 `.github/workflows/ci.yml` 在每个 tag push 时触发：
