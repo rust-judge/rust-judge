@@ -50,6 +50,9 @@
     --scroll-thumb-hover: #c2cad6;
     --selection: rgba(37, 99, 235, .18);
     --caret: #1d4ed8;
+    /* 括号配对高亮 */
+    --bm-bg: rgba(37, 99, 235, .14);
+    --bm-ring: rgba(37, 99, 235, .34);
 
     /* 输出区 */
     --code-ink: #1f2833;
@@ -132,6 +135,8 @@
     --scroll-thumb-hover: #4a5563;
     --selection: rgba(110, 168, 254, .26);
     --caret: #7cb7ff;
+    --bm-bg: rgba(110, 168, 254, .22);
+    --bm-ring: rgba(110, 168, 254, .48);
 
     --code-ink: #d7e0ea;
     --ph-icon-bg: #202a35;
@@ -495,6 +500,12 @@
   .tok-c { color: var(--tok-c); }
   .tok-p { color: var(--tok-p); }
   .tok-f { color: var(--tok-f); }
+  /* 光标所在的一对括号：高亮层在文字下方，底色能透出来 */
+  .tok-bm {
+    border-radius: 2px;
+    background: var(--bm-bg);
+    box-shadow: inset 0 0 0 1px var(--bm-ring);
+  }
 
   /* ---------- 输入 ---------- */
   .side-card { display: flex; flex-direction: column; min-height: 0; }
@@ -917,7 +928,7 @@
   <div class="panes" id="panes">
     <section class="pane pane-editor">
       <div class="pane-head">
-        <span class="tag">源码</span>
+        <span class="tag" title="Tab 缩进 · Shift+Tab 反缩进 · ⌘/ 注释 · Alt+↑↓ 移动行 · Shift+Alt+↓ 复制行 · 输入 ( [ { &quot; ' 自动配对">源码</span>
         <span class="file-name" id="fileName">main.cpp</span>
         <span class="meta" id="codeMeta">0 行</span>
       </div>
@@ -1298,7 +1309,23 @@
     });
   }
 
-  function highlight(src, syntax) {
+  /* marks：需要额外套一层高亮的字符下标（用于括号配对）。
+   * 先按裸文本切段再转义，不能在转义后的 HTML 上切——会切坏 &lt; 这类实体。 */
+  function emitMarked(str, base, marks) {
+    if (!marks || !marks.size || !str) return escapeHtml(str);
+    var out = "", buf = "";
+    for (var i = 0; i < str.length; i++) {
+      if (marks.has(base + i)) {
+        if (buf) { out += escapeHtml(buf); buf = ""; }
+        out += '<span class="tok-bm">' + escapeHtml(str.charAt(i)) + "</span>";
+      } else {
+        buf += str.charAt(i);
+      }
+    }
+    return out + escapeHtml(buf);
+  }
+
+  function highlight(src, syntax, marks) {
     var rx = RX[syntax] || RX.c;
     rx.lastIndex = 0;
     var out = "", last = 0, m;
@@ -1306,8 +1333,8 @@
     var types = (TYPES[syntax] || "").split(" ");
 
     while ((m = rx.exec(src)) !== null) {
-      if (m.index > last) out += escapeHtml(src.slice(last, m.index));
-      var tok = m[0], cls = "";
+      if (m.index > last) out += emitMarked(src.slice(last, m.index), last, marks);
+      var tok = m[0], cls = "", html = "";
 
       if (tok.slice(0, 2) === "//" || tok.slice(0, 2) === "/*") {
         cls = "tok-c";
@@ -1325,10 +1352,11 @@
         else if (tok.charAt(0) === "_" && tok.length > 1) cls = "tok-f";
       }
 
-      out += cls ? '<span class="' + cls + '">' + escapeHtml(tok) + "</span>" : escapeHtml(tok);
+      html = emitMarked(tok, m.index, marks);
+      out += cls ? '<span class="' + cls + '">' + html + "</span>" : html;
       last = m.index + tok.length;
     }
-    out += escapeHtml(src.slice(last));
+    out += emitMarked(src.slice(last), last, marks);
     return out;
   }
 
@@ -1478,7 +1506,7 @@
    * ======================================================= */
   function renderEditor() {
     var text = codeEl.value;
-    hlCode.innerHTML = highlight(text, LANGS[state.lang].syntax) + "\n";
+    hlCode.innerHTML = highlight(text, LANGS[state.lang].syntax, bracketMarks()) + "\n";
 
     var lines = text.split("\n").length;
     var nums = "";
@@ -1490,24 +1518,317 @@
     syncScroll();
   }
 
+  /* 打字时攒到下一帧再重排高亮：在 input 回调里改 DOM 实测会让 Chrome
+   * 把连续输入拆成多次撤销（⌘Z 变成一次只退一个字符），顺带也让按键
+   * 处理更轻——每帧最多重排一次。 */
+  var renderPending = false;
+  function scheduleRender() {
+    if (renderPending) return;
+    renderPending = true;
+    (window.requestAnimationFrame || function (fn) { setTimeout(fn, 16); })(function () {
+      renderPending = false;
+      renderEditor();
+    });
+  }
+
   function syncScroll() {
     var y = codeEl.scrollTop, x = codeEl.scrollLeft;
     hlCode.style.transform = "translate(" + (-x) + "px," + (-y) + "px)";
     gutterInner.style.transform = "translateY(" + (-y) + "px)";
   }
 
-  function insertAtCursor(text) {
-    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
-    var value = codeEl.value;
-    codeEl.value = value.slice(0, start) + text + value.slice(end);
-    codeEl.selectionStart = codeEl.selectionEnd = start + text.length;
-    renderEditor();
+  /* =========================================================
+   * 编辑引擎：括号配对、智能换行、整块缩进、行移动。
+   *
+   * 所有改动都走 execCommand("insertText" / "delete")，而不是直接给
+   * textarea.value 赋值 —— 直接赋值会把浏览器的 undo 栈清空，用户按
+   * 一次 ⌘Z 就整段代码回不来了。execCommand 之后还会校验结果，个别
+   * 浏览器对多行 insertText 处理不一致时退回到直接赋值。
+   * ======================================================= */
+  var INDENT = "    ";
+  var PAIRS = { "(": ")", "[": "]", "{": "}", '"': '"', "'": "'", "`": "`" };
+  var BOPEN = { "(": ")", "[": "]", "{": "}" };
+  var BCLOSE = { ")": "(", "]": "[", "}": "{" };
+  var editing = false;      // 自己触发的编辑，input 事件里不用再渲染一遍
+  var composing = false;    // 输入法组字中
+  var marksKey = "";        // 当前配对高亮的指纹，避免每次移动光标都重绘
+
+  function isWordChar(ch) {
+    return !!ch && /[A-Za-z0-9_$]/.test(ch);
   }
 
-  codeEl.addEventListener("input", renderEditor);
+  function repeatStr(str, n) {
+    var s = "";
+    while (n-- > 0) s += str;
+    return s;
+  }
+
+  /** 把 [start,end) 替换成 text 并设置新选区（text 为空即删除）。 */
+  function applyEdit(start, end, text, selStart, selEnd) {
+    if (selStart == null) selStart = start + text.length;
+    if (selEnd == null) selEnd = selStart;
+
+    var before = codeEl.value;
+    var expected = before.slice(0, start) + text + before.slice(end);
+
+    codeEl.focus();
+    codeEl.setSelectionRange(start, end);
+
+    editing = true;
+    try {
+      document.execCommand(text ? "insertText" : "delete", false, text);
+    } catch (err) { /* 老浏览器：下面统一兜底 */ }
+    // execCommand 不生效或被吞掉时，保证结果一定正确
+    if (codeEl.value !== expected) codeEl.value = expected;
+    editing = false;
+
+    // 兜底：个别浏览器会吞掉末尾换行，选区不能越界
+    var len = codeEl.value.length;
+    if (selEnd > len) selEnd = len;
+    if (selStart > selEnd) selStart = selEnd;
+    codeEl.setSelectionRange(selStart, selEnd);
+    renderEditor();
+    revealCaret();
+  }
+
+  /** 让光标所在行留在可视区域内（wrap=off，一行就是一行）。 */
+  function revealCaret() {
+    var line = codeEl.value.slice(0, codeEl.selectionStart).split("\n").length - 1;
+    var lh = parseFloat(getComputedStyle(codeEl).lineHeight);
+    if (!isFinite(lh) || lh <= 0) lh = 22;
+    var top = 12 + line * lh, bottom = top + lh;
+    var viewTop = codeEl.scrollTop, viewBottom = viewTop + codeEl.clientHeight;
+    if (top < viewTop) codeEl.scrollTop = Math.max(0, top - 12);
+    else if (bottom > viewBottom) codeEl.scrollTop = bottom - codeEl.clientHeight + 12;
+    else return;
+    syncScroll();
+  }
+
+  /* ---------- 括号配对高亮 ---------- */
+
+  function matchPairAt(text, pos) {
+    var i = -1;
+    var cur = text.charAt(pos), prev = text.charAt(pos - 1);
+    if (pos < text.length && (BOPEN[cur] || BCLOSE[cur])) i = pos;
+    else if (pos > 0 && (BOPEN[prev] || BCLOSE[prev])) i = pos - 1;
+    if (i < 0) return null;
+
+    var ch = text.charAt(i), want, dir;
+    if (BOPEN[ch]) { want = BOPEN[ch]; dir = 1; }
+    else { want = BCLOSE[ch]; dir = -1; }
+
+    // 上限防止超长文件里一路扫到底
+    var depth = 0, steps = 0, limit = 60000;
+    for (var k = i; k >= 0 && k < text.length && steps < limit; k += dir, steps++) {
+      var t = text.charAt(k);
+      if (t === ch) depth++;
+      else if (t === want) {
+        depth--;
+        if (depth === 0) return i <= k ? [i, k] : [k, i];
+      }
+    }
+    return null;
+  }
+
+  function bracketMarks() {
+    if (codeEl.selectionStart !== codeEl.selectionEnd) { marksKey = ""; return null; }
+    var hit = matchPairAt(codeEl.value, codeEl.selectionStart);
+    if (!hit) { marksKey = ""; return null; }
+    marksKey = hit[0] + ":" + hit[1];
+    var set = new Set();
+    set.add(hit[0]);
+    set.add(hit[1]);
+    return set;
+  }
+
+  // 光标移动（方向键、点击）也要刷新配对高亮
+  document.addEventListener("selectionchange", function () {
+    if (editing || composing || document.activeElement !== codeEl) return;
+    var before = marksKey;
+    bracketMarks();
+    if (marksKey !== before) renderEditor();
+  });
+
+  /* ---------- 按键处理 ---------- */
+
+  function handlePairKey(e) {
+    var ch = e.key;
+    if (!ch || ch.length !== 1) return false;
+
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    var value = codeEl.value;
+
+    // 1) 输入右括号 / 引号，且后面已经是同一个字符 → 直接跨过去
+    if (start === end && (BCLOSE[ch] || ch === '"' || ch === "'" || ch === "`")) {
+      if (value.charAt(start) === ch) {
+        e.preventDefault();
+        codeEl.setSelectionRange(start + 1, start + 1);
+        renderEditor();
+        return true;
+      }
+    }
+
+    var close = PAIRS[ch];
+    if (!close) return false;
+
+    // 2) 有选区 → 用配对把选区包起来
+    if (start !== end) {
+      e.preventDefault();
+      applyEdit(start, end, ch + value.slice(start, end) + close, start + 1, end + 1);
+      return true;
+    }
+
+    // 3) 引号夹在单词旁边时不补全：don't 不该变成 don''t
+    if (ch === close && (isWordChar(value.charAt(start - 1)) || isWordChar(value.charAt(start)))) return false;
+
+    e.preventDefault();
+    applyEdit(start, end, ch + close, start + 1, start + 1);
+    return true;
+  }
+
+  function smartNewline(e) {
+    var value = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+
+    // 光标正夹在一对空括号里 → 展开成三行，光标落在中间
+    if (start === end && start > 0) {
+      var prev = value.charAt(start - 1), next = value.charAt(start);
+      if (BOPEN[prev] && BOPEN[prev] === next) {
+        e.preventDefault();
+        var ls = value.lastIndexOf("\n", start - 2) + 1;
+        var base = (value.slice(ls, start - 1).match(/^[ \t]*/) || [""])[0];
+        var inner = base + INDENT;
+        applyEdit(start - 1, start + 1, prev + "\n" + inner + "\n" + base + next,
+          start + 1 + inner.length, start + 1 + inner.length);
+        return;
+      }
+    }
+
+    // 普通换行：沿用当前行缩进，行尾还有未闭合的开括号就再缩一级
+    var from = start === end ? start : end;
+    var line = value.slice(value.lastIndexOf("\n", from - 1) + 1, from);
+    var indent = (line.match(/^[ \t]*/) || [""])[0];
+    if (/[{([]\s*$/.test(line)) indent += INDENT;
+    e.preventDefault();
+    applyEdit(start, end, "\n" + indent);
+  }
+
+  function smartBackspace(e) {
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    if (start !== end || start < 1) return;
+
+    var value = codeEl.value;
+    // 空配对 → 一次删掉两个
+    if (PAIRS[value.charAt(start - 1)] === value.charAt(start)) {
+      e.preventDefault();
+      applyEdit(start - 1, start + 1, "", start - 1, start - 1);
+      return;
+    }
+
+    // 缩进里退格 → 一次退一级，而不是一格一格磨
+    var ls = value.lastIndexOf("\n", start - 1) + 1;
+    if (start > ls) {
+      var head = value.slice(ls, start);
+      if (/^ +$/.test(head)) {
+        e.preventDefault();
+        var back = head.length % INDENT.length || INDENT.length;
+        applyEdit(start - back, start, "", start - back, start - back);
+      }
+    }
+  }
+
+  function tabKey(dedent) {
+    var value = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+
+    // 光标单点：补到下一个制表位；有选区（哪怕只有一行）就整块缩进
+    if (!dedent && start === end) {
+      var col = start - (value.lastIndexOf("\n", start - 1) + 1);
+      applyEdit(start, end, repeatStr(" ", INDENT.length - (col % INDENT.length)));
+      return;
+    }
+    shiftLines(dedent ? -1 : 1);
+  }
+
+  /** 整块缩进 / 反缩进，光标与选区跟着平移。 */
+  function shiftLines(dir) {
+    var value = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    if (end > start && value.charAt(end - 1) === "\n") end -= 1; // 别多吃一行
+
+    var ls = value.lastIndexOf("\n", start - 1) + 1;
+    var le = value.indexOf("\n", end);
+    if (le === -1) le = value.length;
+
+    var firstDelta = 0;
+    var block = value.slice(ls, le).split("\n").map(function (line, i) {
+      var d = 0;
+      if (dir > 0) {
+        if (line.length) { line = INDENT + line; d = INDENT.length; } // 空行不塞尾随空格
+      } else {
+        var m = line.match(/^(\t| {1,4})/);
+        if (m) { line = line.slice(m[1].length); d = -m[1].length; }
+      }
+      if (i === 0) firstDelta = d;
+      return line;
+    }).join("\n");
+
+    var newStart = Math.max(ls, Math.min(start + firstDelta, ls + (block.indexOf("\n") < 0 ? block.length : block.indexOf("\n"))));
+    var newEnd = Math.max(newStart, end + (block.length - (le - ls)));
+    // 已经是行首 / 行尾无从缩进时不留空操作，免得脏了撤销栈
+    if (block === value.slice(ls, le) && newStart === start && newEnd === end) return;
+    applyEdit(ls, le, block, newStart, newEnd);
+  }
+
+  /** Alt+↑/↓ 整行（或选中块）上下移动。 */
+  function moveLines(dir) {
+    var value = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    var ls = value.lastIndexOf("\n", start - 1) + 1;
+    var le = value.indexOf("\n", end);
+    if (le === -1) le = value.length;
+    var block = value.slice(ls, le);
+
+    if (dir < 0) {
+      if (ls === 0) return;
+      var ps = value.lastIndexOf("\n", ls - 2) + 1;
+      var up = value.slice(ps, ls - 1);
+      var d1 = up.length + 1;
+      applyEdit(ps, le, block + "\n" + up, start - d1, end - d1);
+    } else {
+      if (le === value.length) return;
+      var ne = value.indexOf("\n", le + 1);
+      if (ne === -1) ne = value.length;
+      var down = value.slice(le + 1, ne);
+      var d2 = down.length + 1;
+      applyEdit(ls, ne, down + "\n" + block, start + d2, end + d2);
+    }
+  }
+
+  /** Shift+Alt+↓ 往下复制当前行（或选中块）。 */
+  function duplicateLines() {
+    var value = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    var ls = value.lastIndexOf("\n", start - 1) + 1;
+    var le = value.indexOf("\n", end);
+    if (le === -1) le = value.length;
+    applyEdit(le, le, "\n" + value.slice(ls, le), start, end);
+  }
+
+  codeEl.addEventListener("compositionstart", function () { composing = true; });
+  codeEl.addEventListener("compositionend", function () {
+    composing = false;
+    renderEditor();
+  });
+
+  codeEl.addEventListener("input", function () {
+    if (editing) return;
+    scheduleRender();
+  });
   codeEl.addEventListener("scroll", syncScroll);
 
   codeEl.addEventListener("keydown", function (e) {
+    if (e.isComposing || e.keyCode === 229) return; // 输入法组字中，别抢键
     var mod = e.metaKey || e.ctrlKey;
 
     if (mod && e.key === "Enter") {
@@ -1520,21 +1841,26 @@
       toggleComment();
       return;
     }
-    if (e.key === "Tab") {
+    if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
       e.preventDefault();
-      insertAtCursor("    ");
+      if (e.shiftKey) duplicateLines();
+      else moveLines(e.key === "ArrowUp" ? -1 : 1);
       return;
     }
-    if (e.key === "Enter") {
-      var before = codeEl.value.slice(0, codeEl.selectionStart);
-      var line = before.slice(before.lastIndexOf("\n") + 1);
-      var indent = (line.match(/^[ \t]*/) || [""])[0];
-      if (/[{([]\s*$/.test(line)) indent += "    ";
-      if (indent) {
-        e.preventDefault();
-        insertAtCursor("\n" + indent);
-      }
+    if (e.key === "Tab" && !mod && !e.altKey) {
+      e.preventDefault();
+      tabKey(e.shiftKey);
+      return;
     }
+    if (e.key === "Enter" && !mod && !e.altKey) {
+      smartNewline(e);
+      return;
+    }
+    if (e.key === "Backspace" && !mod && !e.altKey) {
+      smartBackspace(e);
+      return;
+    }
+    if (!mod && !e.altKey && handlePairKey(e)) return;
   });
 
   function toggleComment() {
@@ -1559,10 +1885,7 @@
       return m + token + l.slice(m.length);
     }).join("\n");
 
-    codeEl.value = value.slice(0, lineStart) + next + value.slice(lineEnd);
-    codeEl.selectionStart = lineStart;
-    codeEl.selectionEnd = lineStart + next.length;
-    renderEditor();
+    applyEdit(lineStart, lineEnd, next, lineStart, lineStart + next.length);
   }
 
   /* =========================================================

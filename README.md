@@ -219,6 +219,27 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 服务启动后会在后台预热上述工具链；日志里的 `toolchain not installed` 表示宿主缺该工具链，
 对应用例会按原有语义失败（编译失败 / `422`），不会被静默降级。
 
+### 编辑器快捷键与输入辅助
+
+编辑器是 `web/index.html` 里 `textarea` + 高亮层的自研实现，没有引入 CodeMirror / Monaco。
+常用编辑行为对齐主流 IDE：
+
+| 操作 | 行为 |
+| --- | --- |
+| 输入 `(` `[` `{` `"` `'` | 自动补全配对，光标停在中间；有选区时用配对把选区包起来 |
+| 输入右括号 / 引号 | 后面已经是同一个字符时直接跨过，不会出现 `[[ ]]` |
+| `Enter` | 沿用当前行缩进；光标夹在一对空括号中间时展开成三行 |
+| `Backspace` | 空配对一次删两个；缩进里一次退一级 |
+| `Tab` / `Shift`+`Tab` | 光标处补到下一个 4 空格制表位；有选区时整块缩进 / 反缩进 |
+| `⌘/`（`Ctrl+/`） | 行注释开关（Python 用 `#`） |
+| `Alt`+`↑` / `↓` | 整行或选中块上下移动 |
+| `Shift`+`Alt`+`↓` | 向下复制当前行 |
+| `⌘↵`（`Ctrl+↵`） | 运行 |
+
+光标停在括号上时会高亮它的配对括号。所有文本改动都走 `document.execCommand`，
+浏览器原生的撤销栈保持有效（直接给 `textarea.value` 赋值会把整段历史清掉）。
+输入法组字期间（`compositionstart` ~ `compositionend`）不拦截任何按键。
+
 ### Tag 自动发布
 
 `.github/workflows/ci.yml` 在每个 tag push 时触发：
