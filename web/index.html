@@ -53,6 +53,11 @@
     /* 括号配对高亮 */
     --bm-bg: rgba(37, 99, 235, .14);
     --bm-ring: rgba(37, 99, 235, .34);
+    /* 查找匹配高亮（打在文字下方，不会挡住选区） */
+    --match-bg: rgba(250, 204, 21, .28);
+    --match-ring: rgba(202, 138, 4, .45);
+    --match-cur-bg: rgba(249, 115, 22, .42);
+    --match-cur-ring: rgba(194, 65, 12, .7);
 
     /* 输出区 */
     --code-ink: #1f2833;
@@ -137,6 +142,10 @@
     --caret: #7cb7ff;
     --bm-bg: rgba(110, 168, 254, .22);
     --bm-ring: rgba(110, 168, 254, .48);
+    --match-bg: rgba(250, 204, 21, .22);
+    --match-ring: rgba(250, 204, 21, .4);
+    --match-cur-bg: rgba(249, 115, 22, .45);
+    --match-cur-ring: rgba(251, 146, 60, .8);
 
     --code-ink: #d7e0ea;
     --ph-icon-bg: #202a35;
@@ -507,6 +516,118 @@
     box-shadow: inset 0 0 0 1px var(--bm-ring);
   }
 
+  /* 查找匹配：纯底色层，文字透明，夹在高亮层和 textarea 之间。
+   * 不画文字就不用重排，也不会和语法高亮抢位置。 */
+  .match-layer {
+    position: absolute; inset: 0;
+    margin: 0;
+    padding: 12px 16px 28px;
+    overflow: hidden;
+    pointer-events: none;
+    white-space: pre;
+    color: transparent;
+    font-family: inherit; font-size: inherit; line-height: inherit;
+  }
+  .match-layer mark {
+    color: transparent;
+    background: var(--match-bg);
+    box-shadow: inset 0 0 0 1px var(--match-ring);
+    border-radius: 2px;
+  }
+  .match-layer mark.cur {
+    background: var(--match-cur-bg);
+    box-shadow: inset 0 0 0 1px var(--match-cur-ring);
+  }
+
+  /* ---------- 查找条（停靠在编辑区上方，不遮代码） ---------- */
+  .find-bar {
+    flex: 0 0 auto;
+    align-self: flex-start;
+    max-width: calc(100% - 24px);
+    display: flex; align-items: center; gap: 4px;
+    flex-wrap: wrap;
+    margin: 8px 12px;
+    padding: 5px 6px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--surface-soft);
+    font-size: 12px;
+  }
+  /* ---------- 跳转行（浮在编辑区右上角） ---------- */
+  .goto-bar {
+    position: absolute;
+    top: 7px; right: 16px;
+    z-index: 6;
+    display: flex; align-items: center; gap: 4px;
+    padding: 5px 6px;
+    border: 1px solid var(--line-strong);
+    border-radius: 9px;
+    background: var(--surface);
+    box-shadow: 0 10px 26px rgba(16, 24, 40, .16);
+    font-size: 12px;
+  }
+  .find-bar[hidden], .goto-bar[hidden] { display: none; }
+  .find-bar input, .goto-bar input {
+    height: 26px; padding: 0 8px;
+    border: 1px solid var(--line); border-radius: 6px;
+    background: var(--input-bg); color: var(--ink);
+    font-family: var(--mono); font-size: 12px;
+    outline: 0;
+  }
+  .find-bar input#findInput { width: 158px; }
+  .find-bar input#replaceInput { width: 128px; }
+  .goto-bar input { width: 66px; }
+  .find-bar input:focus, .goto-bar input:focus {
+    border-color: var(--focus-border);
+    box-shadow: 0 0 0 2px var(--focus-ring);
+  }
+  .find-bar .cnt {
+    min-width: 42px; text-align: center;
+    font-size: 11px; color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .find-bar .cnt.none { color: var(--bad-fg); }
+  .find-bar .sep { width: 1px; height: 16px; background: var(--line); margin: 0 2px; }
+  .find-bar .fbtn, .goto-bar .fbtn {
+    height: 26px; min-width: 26px; padding: 0 6px;
+    border: 1px solid transparent; border-radius: 6px;
+    background: transparent; color: var(--muted);
+    font-family: var(--mono); font-size: 11px; line-height: 1;
+  }
+  .find-bar .fbtn:hover, .goto-bar .fbtn:hover {
+    background: var(--hover-bg); color: var(--ink); border-color: var(--line);
+  }
+  .find-bar .fbtn.on {
+    background: var(--chip-bg); color: var(--ink); border-color: var(--line-strong);
+  }
+  .find-bar .fbtn.wide, .goto-bar .fbtn.wide { padding: 0 9px; font-family: var(--sans); }
+  .goto-bar > span { color: var(--muted); font-size: 11.5px; padding-left: 2px; }
+
+  /* ---------- 快捷键速查 ---------- */
+  .modal .sheet-wide { max-width: 700px; }
+  .keys-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 26px; }
+  .keys-group h3 {
+    margin: 0 0 7px; font-size: 11px; font-weight: 650;
+    letter-spacing: .06em; text-transform: uppercase; color: var(--muted);
+  }
+  .keys-row {
+    display: flex; align-items: baseline; gap: 10px;
+    padding: 3px 0; font-size: 12.5px;
+  }
+  .keys-row .k { flex: 0 0 auto; min-width: 104px; display: flex; flex-wrap: wrap; gap: 2px 2px; }
+  .keys-row .d { color: var(--ink-soft); }
+  .keys-row kbd, .keys-tip kbd {
+    font-family: var(--mono); font-size: 10.5px;
+    padding: 2px 5px; border-radius: 4px;
+    border: 1px solid var(--line);
+    background: var(--surface-soft);
+    color: var(--muted);
+  }
+  .keys-tip { font-size: 11.5px; color: var(--muted); line-height: 1.7; }
+  @media (max-width: 700px) {
+    .keys-grid { grid-template-columns: 1fr; gap: 12px; }
+  }
+
   /* ---------- 输入 ---------- */
   .side-card { display: flex; flex-direction: column; min-height: 0; }
 
@@ -740,6 +861,7 @@
     border-bottom: 1px solid var(--line);
   }
   .sheet-head h2 { margin: 0; font-size: 14px; font-weight: 650; }
+  .sheet-head .sheet-sub { font-size: 11.5px; color: var(--muted-2); margin-left: 2px; }
   .sheet-head .x { margin-left: auto; }
   .sheet-body { padding: 14px 16px; overflow: auto; display: flex; flex-direction: column; gap: 13px; }
   .sheet-foot {
@@ -881,6 +1003,12 @@
         <path d="M21 12.9A8.6 8.6 0 1 1 11.1 3a6.7 6.7 0 0 0 9.9 9.9Z"/>
       </svg>
     </button>
+    <button class="icon-btn" id="helpBtn" title="键盘快捷键（⇧⌘/）" aria-label="键盘快捷键">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.5" y="6" width="19" height="12" rx="2.6"/>
+        <path d="M6 10h.01M9.4 10h.01M12.8 10h.01M16.2 10h.01M6 13.4h.01M9.4 13.4h.01M12.8 13.4h.01M16.2 13.4h.01M8 16.2h8"/>
+      </svg>
+    </button>
     <button class="icon-btn" id="settingsBtn" title="设置">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="3"/>
@@ -928,15 +1056,36 @@
   <div class="panes" id="panes">
     <section class="pane pane-editor">
       <div class="pane-head">
-        <span class="tag" title="Tab 缩进 · Shift+Tab 反缩进 · ⌘/ 注释 · Alt+↑↓ 移动行 · Shift+Alt+↓ 复制行 · 输入 ( [ { &quot; ' 自动配对">源码</span>
+        <span class="tag" title="Tab 缩进 · Shift+Tab 反缩进 · ⌘/ 注释 · ⇧⌥↑↓ 移动行 · ⌘D 复制行 · ⌘F 查找 · ⌘⇧/ 全部快捷键">源码</span>
         <span class="file-name" id="fileName">main.cpp</span>
         <span class="meta" id="codeMeta">0 行</span>
       </div>
+      <div class="find-bar" id="findBar" hidden>
+        <input id="findInput" type="text" placeholder="查找" aria-label="查找" autocomplete="off" spellcheck="false" />
+        <span class="cnt" id="findCount">0/0</span>
+        <button class="fbtn" id="findPrev" title="上一个匹配（⇧↵）" aria-label="上一个匹配">↑</button>
+        <button class="fbtn" id="findNext" title="下一个匹配（↵）" aria-label="下一个匹配">↓</button>
+        <button class="fbtn" id="findCase" title="区分大小写" aria-pressed="false">Aa</button>
+        <span class="sep" aria-hidden="true"></span>
+        <input id="replaceInput" type="text" placeholder="替换为" aria-label="替换为" autocomplete="off" spellcheck="false" />
+        <button class="fbtn wide" id="replaceOne" title="替换当前匹配">替换</button>
+        <button class="fbtn wide" id="replaceAll" title="替换全部匹配">全部</button>
+        <button class="fbtn" id="findClose" title="关闭（Esc）" aria-label="关闭查找">✕</button>
+      </div>
+
       <div class="editor" id="editor">
         <div class="gutter" aria-hidden="true"><div class="gutter-inner" id="gutterInner"></div></div>
         <div class="code-area">
           <pre class="hl" id="hl" aria-hidden="true"><code id="hlCode"></code></pre>
+          <pre class="match-layer" id="matchLayer" aria-hidden="true"></pre>
           <textarea id="code" class="code-input" wrap="off" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="代码编辑器"></textarea>
+        </div>
+
+        <div class="goto-bar" id="gotoBar" hidden>
+          <span>跳到行</span>
+          <input id="gotoInput" type="text" inputmode="numeric" placeholder="1" aria-label="行号" />
+          <button class="fbtn wide" id="gotoGo" title="跳转（↵）">跳转</button>
+          <button class="fbtn" id="gotoClose" title="关闭（Esc）" aria-label="关闭跳转">✕</button>
         </div>
       </div>
     </section>
@@ -1058,6 +1207,24 @@
       <span class="status" id="settingsStatus"></span>
       <button class="btn" id="testBtn">检测连接</button>
       <button class="btn btn-run" id="saveBtn">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 键盘快捷键速查 -->
+<div class="modal" id="keysModal" role="dialog" aria-modal="true" aria-labelledby="keysTitle">
+  <div class="sheet sheet-wide">
+    <div class="sheet-head">
+      <h2 id="keysTitle">键盘快捷键</h2>
+      <span class="sheet-sub">JetBrains 默认键位</span>
+      <button class="icon-btn x" id="keysClose" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body" id="keysBody"></div>
+    <div class="sheet-foot">
+      <span class="status keys-tip">输入法组字期间不抢键；所有改动都能用 <kbd id="keysUndoKbd">⌘Z</kbd> 撤销</span>
+      <button class="btn btn-run" id="keysOk">知道了</button>
     </div>
   </div>
 </div>
@@ -1516,6 +1683,8 @@
     codeMeta.textContent = lines + " 行 · " + text.length + " 字符";
     try { localStorage.setItem(LS.code + state.lang, text); } catch (e) {}
     syncScroll();
+    // 查找面板开着时，正文一变就要重算匹配位置
+    if (findBar && !findBar.hidden) updateMatches(false);
   }
 
   /* 打字时攒到下一帧再重排高亮：在 input 回调里改 DOM 实测会让 Chrome
@@ -1533,8 +1702,10 @@
 
   function syncScroll() {
     var y = codeEl.scrollTop, x = codeEl.scrollLeft;
-    hlCode.style.transform = "translate(" + (-x) + "px," + (-y) + "px)";
+    var tf = "translate(" + (-x) + "px," + (-y) + "px)";
+    hlCode.style.transform = tf;
     gutterInner.style.transform = "translateY(" + (-y) + "px)";
+    if (matchLayer) matchLayer.style.transform = tf;
   }
 
   /* =========================================================
@@ -1594,8 +1765,7 @@
   /** 让光标所在行留在可视区域内（wrap=off，一行就是一行）。 */
   function revealCaret() {
     var line = codeEl.value.slice(0, codeEl.selectionStart).split("\n").length - 1;
-    var lh = parseFloat(getComputedStyle(codeEl).lineHeight);
-    if (!isFinite(lh) || lh <= 0) lh = 22;
+    var lh = lineHeightPx();
     var top = 12 + line * lh, bottom = top + lh;
     var viewTop = codeEl.scrollTop, viewBottom = viewTop + codeEl.clientHeight;
     if (top < viewTop) codeEl.scrollTop = Math.max(0, top - 12);
@@ -1780,7 +1950,7 @@
     applyEdit(ls, le, block, newStart, newEnd);
   }
 
-  /** Alt+↑/↓ 整行（或选中块）上下移动。 */
+  /** ⇧Alt+↑/↓ 整行（或选中块）上下移动。 */
   function moveLines(dir) {
     var value = codeEl.value;
     var start = codeEl.selectionStart, end = codeEl.selectionEnd;
@@ -1805,10 +1975,16 @@
     }
   }
 
-  /** Shift+Alt+↓ 往下复制当前行（或选中块）。 */
+  /** ⇧Alt+↓ / ⌘D 复制当前行（或选中块）。选中的是一段文字就在选区后面复制一份。 */
   function duplicateLines() {
     var value = codeEl.value;
     var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+
+    if (start !== end && value.slice(start, end).indexOf("\n") === -1) {
+      applyEdit(end, end, value.slice(start, end), start, end);
+      return;
+    }
+
     var ls = value.lastIndexOf("\n", start - 1) + 1;
     var le = value.indexOf("\n", end);
     if (le === -1) le = value.length;
@@ -1823,44 +1999,389 @@
 
   codeEl.addEventListener("input", function () {
     if (editing) return;
+    selStack.length = 0;      // 手打的字打断「扩展选区」的层级记忆
+    if (findState) findState.anchor = codeEl.selectionStart;
     scheduleRender();
   });
   codeEl.addEventListener("scroll", syncScroll);
+  codeEl.addEventListener("click", function () {
+    if (findState) findState.anchor = codeEl.selectionStart;
+  });
+
+  /* =========================================================
+   * 键位：对齐 JetBrains 默认键位（macOS / Windows 自适应）
+   *
+   * macOS 上 mod = ⌘，Windows / Linux 上 mod = Ctrl；个别键在两边
+   * 的默认值不同（删除行），单独判断。所有编辑仍然走
+   * applyEdit → execCommand，⌘Z 能一层层退回去。
+   * ======================================================= */
+  var IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+  var selStack = [];        // ⌥↑ 每扩展一层压一次，⌥↓ 逐层弹回
+
+  function lineStartAt(text, pos) { return text.lastIndexOf("\n", pos - 1) + 1; }
+  function lineEndAt(text, pos) {
+    var i = text.indexOf("\n", pos);
+    return i === -1 ? text.length : i;
+  }
+  function lineIndent(text, pos) {
+    return (text.slice(lineStartAt(text, pos), lineEndAt(text, pos)).match(/^[ \t]*/) || [""])[0];
+  }
+  function lineHeightPx() {
+    var lh = parseFloat(getComputedStyle(codeEl).lineHeight);
+    return isFinite(lh) && lh > 0 ? lh : 22;
+  }
+
+  /* ---------- 删除行 / 另起一行 ---------- */
+
+  /** ⌘⌫：删掉光标所在行（有选区就删整个选区覆盖的行）。 */
+  function deleteLine() {
+    var text = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    var ls = lineStartAt(text, start);
+    var le = lineEndAt(text, end);
+    var from = ls, to;
+
+    if (le === text.length) {
+      // 最后一行没有尾随换行：把前一行的换行一起删掉，否则会剩个空行
+      if (ls === 0) { from = 0; to = text.length; }
+      else { from = ls - 1; to = text.length; }
+    } else {
+      to = le + 1;
+    }
+
+    var next = text.slice(0, from) + text.slice(to);
+    var caret = Math.max(from, Math.min(start - (to - from), next.length));
+    applyEdit(from, to, "", caret, caret);
+  }
+
+  /** ⇧↵：不拆当前行，在下方另起一行并把光标放上去。 */
+  function insertLineAfter() {
+    var text = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    var le = lineEndAt(text, end);
+    var indent = lineIndent(text, start);
+    if (/[{([]\s*$/.test(text.slice(lineStartAt(text, start), le))) indent += INDENT;
+    applyEdit(le, le, "\n" + indent, le + 1 + indent.length);
+  }
+
+  /** ⌥⌘↵：在上方另起一行。 */
+  function insertLineBefore() {
+    var text = codeEl.value;
+    var ls = lineStartAt(text, codeEl.selectionStart);
+    var indent = lineIndent(text, ls);
+    applyEdit(ls, ls, indent + "\n", ls + indent.length);
+  }
+
+  /* ---------- 扩展 / 收缩选区 ---------- */
+
+  function wordRangeAt(text, pos) {
+    var s = pos, e = pos;
+    if (!isWordChar(text.charAt(pos)) && !isWordChar(text.charAt(pos - 1))) return null;
+    while (s > 0 && isWordChar(text.charAt(s - 1))) s--;
+    while (e < text.length && isWordChar(text.charAt(e))) e++;
+    return s === e ? null : [s, e];
+  }
+
+  /** 包住 pos 的最内层括号对，返回含括号本身的区间。 */
+  function enclosingPair(text, pos) {
+    var close2open = { ")": "(", "]": "[", "}": "{" };
+    var depth = { "(": 0, "[": 0, "{": 0 };
+    for (var i = pos - 1; i >= 0; i--) {
+      var c = text.charAt(i), o = close2open[c];
+      if (o) { depth[o]++; continue; }
+      if (depth[c] > 0) { depth[c]--; continue; }
+      if (BOPEN[c]) {
+        var hit = matchPairAt(text, i);
+        if (hit && hit[1] >= pos - 1) return hit;
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /** 由小到大的「候选选区」阶梯：单词 → 整行 → 括号内 → 括号块 → 全文。 */
+  function selectionLadder(text, s, e) {
+    var out = [];
+    var w1 = wordRangeAt(text, s), w2 = wordRangeAt(text, e);
+    if (w1) out.push(w1);
+    if (w2) out.push(w2);
+    out.push([lineStartAt(text, s), lineEndAt(text, e)]);
+
+    var pair = enclosingPair(text, e) || enclosingPair(text, s);
+    if (pair) {
+      out.push([pair[0] + 1, pair[1]]);      // 先选括号里的内容
+      out.push([pair[0], pair[1] + 1]);      // 再连括号一起选
+      var outer = enclosingPair(text, pair[0]);
+      if (outer) {
+        out.push([outer[0] + 1, outer[1]]);
+        out.push([outer[0], outer[1] + 1]);
+      }
+    }
+    out.push([0, text.length]);
+    return out;
+  }
+
+  /** ⌥↑ 扩展选区，⌥↓ 退回上一层。 */
+  function extendSelection(forward) {
+    var text = codeEl.value;
+    var s = codeEl.selectionStart, e = codeEl.selectionEnd;
+
+    if (!forward) {
+      if (!selStack.length) return;
+      var prev = selStack.pop();
+      codeEl.setSelectionRange(prev[0], prev[1]);
+      revealCaret();
+      renderEditor();
+      return;
+    }
+
+    var best = null, cands = selectionLadder(text, s, e);
+    for (var i = 0; i < cands.length; i++) {
+      var c = cands[i];
+      if (c[0] > s || c[1] < e || c[1] - c[0] <= e - s) continue;
+      if (!best || c[1] - c[0] < best[1] - best[0]) best = c;
+    }
+    if (!best) return;
+
+    selStack.push([s, e]);
+    codeEl.setSelectionRange(best[0], best[1]);
+    revealCaret();
+    renderEditor();
+  }
+
+  /* ---------- 合并行 / 大小写 / 配对括号 ---------- */
+
+  /** ⌃⇧J：把下一行并到当前行；行尾有 // 注释时把注释挪到最后。 */
+  function joinLines() {
+    var text = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    var from = lineStartAt(text, start);
+    var to = lineEndAt(text, end);
+    if (to >= text.length) return;                       // 已经是最后一行
+
+    var nextTo = lineEndAt(text, to + 1);
+    var head = text.slice(from, to);
+    var body = text.slice(to + 1, nextTo).replace(/^[ \t]+/, "");
+    if (!body) return;
+
+    var merged, caret;
+    var ci = head.indexOf("//");
+    if (ci >= 0) {
+      var codePart = head.slice(0, ci).replace(/[ \t]+$/, "");
+      var cmt = head.slice(ci).replace(/[ \t]+$/, "");
+      merged = (codePart ? codePart + " " : "") + body + " " + cmt;
+      caret = from + (codePart ? codePart.length + 1 : 0) + body.length;
+    } else {
+      var glue = /[([{]$/.test(head) || /^[)\]},.;:]/.test(body) ? "" : " ";
+      merged = head + glue + body;
+      caret = from + merged.length;
+    }
+    applyEdit(from, nextTo, merged, caret, caret);
+  }
+
+  /** ⇧⌘U：切换选区（没有选区就取光标所在单词）的大小写。 */
+  function toggleCase() {
+    var text = codeEl.value;
+    var s = codeEl.selectionStart, e = codeEl.selectionEnd;
+    if (s === e) {
+      var w = wordRangeAt(text, s);
+      if (!w) return;
+      s = w[0]; e = w[1];
+    }
+    var seg = text.slice(s, e);
+    var next = /[a-z]/.test(seg) ? seg.toUpperCase() : seg.toLowerCase();
+    if (next === seg) return;
+    applyEdit(s, e, next, s, s + next.length);
+  }
+
+  /** ⌃M：跳到配对括号；光标不在括号上就提示。 */
+  function jumpToMatch() {
+    var text = codeEl.value;
+    var pos = codeEl.selectionStart;
+    var at = -1;
+    if (pos < text.length && (BOPEN[text.charAt(pos)] || BCLOSE[text.charAt(pos)])) at = pos;
+    else if (pos > 0 && (BOPEN[text.charAt(pos - 1)] || BCLOSE[text.charAt(pos - 1)])) at = pos - 1;
+    if (at < 0) { toast("光标不在括号上"); return; }
+
+    var hit = matchPairAt(text, at);
+    if (!hit) { toast("没有找到匹配的括号"); return; }
+    var target = at === hit[0] ? hit[1] : hit[0];
+    codeEl.setSelectionRange(target, target);
+    revealCaret();
+    renderEditor();
+  }
+
+  /* ---------- 重新缩进（⇧⌘L 风格：只改行首空白，不动行内） ---------- */
+
+  function reindentBrace(text) {
+    var lines = text.split("\n");
+    var out = [];
+    var depth = 0, inBlock = false;
+
+    for (var i = 0; i < lines.length; i++) {
+      var body = lines[i].replace(/[ \t]+$/, "").replace(/^[ \t]+/, "");
+      if (!body) { out.push(""); continue; }
+
+      var first = body.charAt(0);
+      var lead = (first === "}" || first === ")" || first === "]") ? 1 : 0;
+      out.push(repeatStr(INDENT, Math.max(0, depth - lead)) + body);
+
+      // 数这一层新增的括号深度：字符串和注释里的括号不算
+      var k = 0, quote = "";
+      while (k < body.length) {
+        var c = body.charAt(k), n = body.charAt(k + 1);
+        if (inBlock) {
+          if (c === "*" && n === "/") { inBlock = false; k += 2; continue; }
+          k++; continue;
+        }
+        if (quote) {
+          if (c === "\\") { k += 2; continue; }
+          if (c === quote) quote = "";
+          k++; continue;
+        }
+        if (c === "/" && n === "/" && !quote) break;
+        if (c === "/" && n === "*" && !quote) { inBlock = true; k += 2; continue; }
+        if (c === '"' || c === "`") { quote = c; k++; continue; }
+        if (c === "'") {
+          // 只有 'x' / '\n' 这种字符字面量算字符串，Rust 的 'a 生命周期不算
+          if (n === "\\" && body.charAt(k + 3) === "'") { k += 4; continue; }
+          if (n && body.charAt(k + 2) === "'") { k += 3; continue; }
+          k++; continue;
+        }
+        if (c === "{") depth++;
+        else if (c === "}") depth = Math.max(0, depth - 1);
+        k++;
+      }
+    }
+    return out.join("\n");
+  }
+
+  /** ⌥⌘L：按括号层级重排行首缩进。Python 靠缩进表达层级，不参与。 */
+  function reformat() {
+    if (LANGS[state.lang].syntax === "python") {
+      toast("Python 用缩进表达层级，暂不自动重排");
+      return;
+    }
+    var text = codeEl.value;
+    var next = reindentBrace(text);
+    if (next === text) { toast("缩进已经是规范的"); return; }
+    var caret = Math.min(codeEl.selectionStart, next.length);
+    applyEdit(0, text.length, next, caret, caret);
+    toast("已按括号层级重新缩进");
+  }
+
+  /* ---------- 块注释 ---------- */
+
+  /** ⌥⌘/：用块注释包住选区；已经包住就拆掉。Python 退回行注释。 */
+  function toggleBlockComment() {
+    if (LANGS[state.lang].syntax === "python") { toggleComment(); return; }
+
+    var text = codeEl.value;
+    var s = codeEl.selectionStart, e = codeEl.selectionEnd;
+    if (s === e) {
+      s = lineStartAt(text, s);
+      e = lineEndAt(text, e);
+    }
+    var seg = text.slice(s, e);
+
+    // 选区正好是上一次包出来的内容 → 连两侧的 /* */ 一起拆掉
+    if (s !== e && text.slice(s - 3, s) === "/* " && text.slice(e, e + 3) === " */") {
+      applyEdit(s - 3, e + 3, seg, s - 3, s - 3 + seg.length);
+      return;
+    }
+
+    var wrapped = seg.match(/^([ \t]*)\/\*([\s\S]*?)\*\/[ \t]*$/);
+    if (wrapped) {
+      var inner = wrapped[2].replace(/^[ \t]+|[ \t]+$/g, "");
+      applyEdit(s, e, wrapped[1] + inner, s, s + wrapped[1].length + inner.length);
+      return;
+    }
+    applyEdit(s, e, "/* " + seg + " */", s + 3, s + 3 + seg.length);
+  }
+
+  /* ---------------- 按键分发 ---------------- */
 
   codeEl.addEventListener("keydown", function (e) {
-    if (e.isComposing || e.keyCode === 229) return; // 输入法组字中，别抢键
-    var mod = e.metaKey || e.ctrlKey;
+    if (e.isComposing || e.keyCode === 229) return;   // 输入法组字中，别抢键
 
-    if (mod && e.key === "Enter") {
+    var mod = e.metaKey || e.ctrlKey;
+    var alt = e.altKey, shift = e.shiftKey;
+    var key = e.key;
+
+    // ⌥↑ / ⌥↓ 是「扩展 / 收缩选区」，其它按键都会打断这一串操作
+    var growing = alt && !mod && !shift && (key === "ArrowUp" || key === "ArrowDown");
+    if (!growing) selStack.length = 0;
+
+    // 运行
+    if (mod && !alt && key === "Enter") { e.preventDefault(); run(); return; }
+
+    // 注释 / 块注释 / 快捷键速查（⌘/ · ⌥⌘/ · ⇧⌘/）
+    if (mod && e.code === "Slash") {
       e.preventDefault();
-      run();
+      if (shift) openKeys();
+      else if (alt) toggleBlockComment();
+      else toggleComment();
       return;
     }
-    if (mod && (e.key === "/" || e.code === "Slash")) {
+
+    // 查找替换（⌘F · ⌘R · ⌘G）
+    if (mod && !alt && (key === "f" || key === "F")) { e.preventDefault(); openFind("find"); return; }
+    if (mod && !alt && (key === "r" || key === "R")) { e.preventDefault(); openFind("replace"); return; }
+    if (mod && !alt && (key === "g" || key === "G")) {
+      e.preventDefault(); findStep(shift ? -1 : 1); return;
+    }
+
+    // 跳到行（⌘L）；同一个键加 ⌥ 是重新缩进（⌥⌘L）。
+    // 按 code 判断：macOS 按住 ⌥ 时 e.key 会变成特殊字符（⌥L 是 ¬）。
+    if (mod && !shift && e.code === "KeyL") {
       e.preventDefault();
-      toggleComment();
+      if (alt) reformat(); else openGoto();
       return;
     }
-    if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-      e.preventDefault();
-      if (e.shiftKey) duplicateLines();
-      else moveLines(e.key === "ArrowUp" ? -1 : 1);
-      return;
+
+    // 复制行（⌘D）
+    if (mod && !alt && !shift && (key === "d" || key === "D")) {
+      e.preventDefault(); duplicateLines(); return;
     }
-    if (e.key === "Tab" && !mod && !e.altKey) {
-      e.preventDefault();
-      tabKey(e.shiftKey);
-      return;
+
+    // 删除行（macOS ⌘⌫ / Windows Ctrl+Y）
+    var delLine = IS_MAC
+      ? (mod && !alt && !shift && key === "Backspace")
+      : (e.ctrlKey && !e.metaKey && !alt && !shift && (key === "y" || key === "Y"));
+    if (delLine) { e.preventDefault(); deleteLine(); return; }
+
+    // 移动行（⇧⌥↑ / ⇧⌥↓）
+    if (alt && shift && !mod && (key === "ArrowUp" || key === "ArrowDown")) {
+      e.preventDefault(); moveLines(key === "ArrowUp" ? -1 : 1); return;
     }
-    if (e.key === "Enter" && !mod && !e.altKey) {
-      smartNewline(e);
-      return;
+
+    // 扩展 / 收缩选区（⌥↑ / ⌥↓）
+    if (growing) { e.preventDefault(); extendSelection(key === "ArrowUp"); return; }
+
+    // 另起一行（⇧↵ 下方 · ⌥⌘↵ 上方）
+    if (shift && !mod && !alt && key === "Enter") { e.preventDefault(); insertLineAfter(); return; }
+    if (mod && alt && key === "Enter") { e.preventDefault(); insertLineBefore(); return; }
+
+    // 合并下一行（⌃⇧J）
+    if (e.ctrlKey && shift && !alt && (key === "j" || key === "J")) {
+      e.preventDefault(); joinLines(); return;
     }
-    if (e.key === "Backspace" && !mod && !e.altKey) {
-      smartBackspace(e);
-      return;
+
+    // 大小写切换（⇧⌘U）
+    if (mod && shift && !alt && (key === "u" || key === "U")) {
+      e.preventDefault(); toggleCase(); return;
     }
-    if (!mod && !e.altKey && handlePairKey(e)) return;
+
+    // 跳到配对括号（⌃M）
+    if (e.ctrlKey && !e.metaKey && !shift && !alt && (key === "m" || key === "M")) {
+      e.preventDefault(); jumpToMatch(); return;
+    }
+
+    // 缩进 / 换行 / 退格 / 括号配对
+    if (key === "Tab" && !mod && !alt) { e.preventDefault(); tabKey(shift); return; }
+    if (key === "Enter" && !mod && !alt) { smartNewline(e); return; }
+    if (key === "Backspace" && !mod && !alt && !shift) { smartBackspace(e); return; }
+    if (!mod && !alt && handlePairKey(e)) return;
   });
 
   function toggleComment() {
@@ -1887,6 +2408,353 @@
 
     applyEdit(lineStart, lineEnd, next, lineStart, lineStart + next.length);
   }
+
+  /* =========================================================
+   * 查找 / 替换（⌘F · ⌘R · ⌘G）
+   *
+   * 匹配高亮单独一层 .match-layer：只画底色、文字透明，
+   * 夹在语法高亮和 textarea 中间，不会干扰选区与光标。
+   * ======================================================= */
+  var findBar = $("findBar");
+  var findInput = $("findInput");
+  var replaceInput = $("replaceInput");
+  var findCount = $("findCount");
+  var findCaseBtn = $("findCase");
+  var matchLayer = $("matchLayer");
+  var findState = { matches: [], idx: -1, caseSensitive: false, saved: null, anchor: 0 };
+
+  function collectMatches(text, query, caseSensitive) {
+    var out = [];
+    if (!query) return out;
+    var hay = caseSensitive ? text : text.toLowerCase();
+    var needle = caseSensitive ? query : query.toLowerCase();
+    var i = 0;
+    // 上限防止极端查询把整页拖死
+    while (out.length < 3000) {
+      var hit = hay.indexOf(needle, i);
+      if (hit === -1) break;
+      out.push({ s: hit, e: hit + needle.length });
+      i = hit + Math.max(1, needle.length);
+    }
+    return out;
+  }
+
+  function paintMatches() {
+    var list = findState.matches;
+    findCount.textContent = (list.length ? findState.idx + 1 : 0) + "/" + list.length;
+    findCount.classList.toggle("none", list.length === 0);
+    if (!list.length) { matchLayer.innerHTML = ""; return; }
+
+    var text = codeEl.value, out = "", last = 0;
+    for (var i = 0; i < list.length; i++) {
+      out += escapeHtml(text.slice(last, list[i].s));
+      out += "<mark" + (i === findState.idx ? ' class="cur"' : "") + ">" +
+        escapeHtml(text.slice(list[i].s, list[i].e)) + "</mark>";
+      last = list[i].e;
+    }
+    matchLayer.innerHTML = out + escapeHtml(text.slice(last)) + "\n";
+    syncScroll();
+  }
+
+  function updateMatches(nearCaret) {
+    var matches = collectMatches(codeEl.value, findInput.value, findState.caseSensitive);
+    findState.matches = matches;
+
+    if (!matches.length) {
+      findState.idx = -1;
+    } else if (nearCaret) {
+      // 从「打开查找时光标所在处」往后找，而不是从当前选中项往后找——
+      // 否则一边打字一边把命中点往后推，输入 int 会直接从第二处开始
+      var caret = findState.anchor, i = 0;
+      while (i < matches.length && matches[i].s < caret) i++;
+      findState.idx = i < matches.length ? i : 0;
+    } else if (findState.idx < 0 || findState.idx >= matches.length) {
+      findState.idx = 0;
+    }
+    paintMatches();
+  }
+
+  function scrollPosIntoView(pos) {
+    var line = codeEl.value.slice(0, pos).split("\n").length - 1;
+    var lh = lineHeightPx();
+    var top = 12 + line * lh;
+    var view = codeEl.clientHeight;
+    if (top < codeEl.scrollTop || top + lh > codeEl.scrollTop + view) {
+      codeEl.scrollTop = Math.max(0, top - view / 3);
+    }
+    syncScroll();
+  }
+
+  function focusMatch() {
+    var m = findState.matches[findState.idx];
+    if (!m) return;
+    // 只设选区，不 focus：焦点留在输入框里才能继续打字
+    codeEl.setSelectionRange(m.s, m.e);
+    scrollPosIntoView(m.s);
+    paintMatches();
+  }
+
+  function openFind(mode) {
+    if (findBar.hidden) {
+      findState.anchor = codeEl.selectionStart;
+      findState.saved = [codeEl.selectionStart, codeEl.selectionEnd];
+      var sel = codeEl.value.slice(findState.saved[0], findState.saved[1]);
+      if (sel && sel.indexOf("\n") === -1 && sel.length <= 120) findInput.value = sel;
+    }
+    findBar.hidden = false;
+    if (mode === "replace") replaceInput.focus();
+    else findInput.focus();
+    findInput.select();
+    updateMatches(true);
+    if (findState.idx >= 0) focusMatch();
+  }
+
+  function closeFind() {
+    findBar.hidden = true;
+    findState.matches = [];
+    findState.idx = -1;
+    findState.saved = null;
+    matchLayer.innerHTML = "";
+    codeEl.focus();
+    renderEditor();
+  }
+
+  function findStep(dir) {
+    if (findBar.hidden) { openFind("find"); return; }
+    updateMatches(false);
+    var n = findState.matches.length;
+    if (!n) return;
+    findState.idx = (findState.idx + dir + n) % n;
+    focusMatch();
+  }
+
+  function replaceCurrent() {
+    updateMatches(false);
+    var m = findState.matches[findState.idx];
+    if (!m) return;
+    var repl = replaceInput.value;
+    applyEdit(m.s, m.e, repl, m.s, m.s + repl.length);
+    findInput.focus();
+    updateMatches(false);
+  }
+
+  function replaceAll() {
+    updateMatches(false);
+    var list = findState.matches.slice();
+    if (!list.length) return;
+
+    var text = codeEl.value, repl = replaceInput.value, out = "", last = 0;
+    for (var i = 0; i < list.length; i++) {
+      out += text.slice(last, list[i].s) + repl;
+      last = list[i].e;
+    }
+    out += text.slice(last);
+
+    var caret = Math.min(codeEl.selectionStart, out.length);
+    applyEdit(0, text.length, out, caret, caret);
+    findInput.focus();
+    updateMatches(true);
+    focusMatch();
+    toast("已替换 " + list.length + " 处");
+  }
+
+  findInput.addEventListener("input", function () { updateMatches(true); });
+  findInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); findStep(e.shiftKey ? -1 : 1); }
+  });
+  replaceInput.addEventListener("keydown", function (e) {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    if (e.metaKey || e.ctrlKey) replaceAll();
+    else replaceCurrent();
+  });
+  $("findNext").addEventListener("click", function () { findStep(1); });
+  $("findPrev").addEventListener("click", function () { findStep(-1); });
+  $("findCase").addEventListener("click", function () {
+    findState.caseSensitive = !findState.caseSensitive;
+    findCaseBtn.classList.toggle("on", findState.caseSensitive);
+    findCaseBtn.setAttribute("aria-pressed", String(findState.caseSensitive));
+    updateMatches(false);
+  });
+  $("replaceOne").addEventListener("click", replaceCurrent);
+  $("replaceAll").addEventListener("click", replaceAll);
+  $("findClose").addEventListener("click", closeFind);
+
+  /* =========================================================
+   * 跳到指定行（⌘L）
+   * ======================================================= */
+  var gotoBar = $("gotoBar");
+  var gotoInput = $("gotoInput");
+
+  function openGoto() {
+    var total = codeEl.value.split("\n").length;
+    gotoInput.placeholder = "1-" + total;
+    gotoInput.value = String(codeEl.value.slice(0, codeEl.selectionStart).split("\n").length);
+    gotoBar.hidden = false;
+    gotoInput.focus();
+    gotoInput.select();
+  }
+
+  function closeGoto() {
+    gotoBar.hidden = true;
+    codeEl.focus();
+  }
+
+  function gotoLine() {
+    var lines = codeEl.value.split("\n");
+    var n = parseInt(gotoInput.value, 10);
+    if (!isFinite(n)) { closeGoto(); return; }
+    n = Math.max(1, Math.min(lines.length, n));
+
+    var pos = 0;
+    for (var i = 0; i < n - 1; i++) pos += lines[i].length + 1;
+    closeGoto();
+    codeEl.setSelectionRange(pos, pos);
+    scrollPosIntoView(pos);
+    renderEditor();
+  }
+
+  gotoInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); gotoLine(); }
+  });
+  $("gotoGo").addEventListener("click", gotoLine);
+  $("gotoClose").addEventListener("click", closeGoto);
+
+  /* =========================================================
+   * 快捷键速查表（⌘⇧/ 或右上角键盘按钮）
+   * ======================================================= */
+  var TOP_KEYS = IS_MAC ? "⌘" : "Ctrl";
+  var SHIFT_KEYS = IS_MAC ? "⇧" : "Shift";
+  var ALT_KEYS = IS_MAC ? "⌥" : "Alt";
+  var CTRL_KEYS = IS_MAC ? "⌃" : "Ctrl";
+
+  var KEY_GROUPS = [
+    {
+      title: "编辑",
+      items: [
+        ["mod+D", "复制当前行或选区"],
+        [IS_MAC ? "mod+Backspace" : "ctrl+Y", "删除当前行"],
+        ["shift+Enter", "在下方另起一行"],
+        ["mod+alt+Enter", "在上方另起一行"],
+        ["mod+/", "行注释开关"],
+        ["mod+alt+/", "块注释开关（/* … */）"],
+        ["mod+shift+U", "切换大小写"],
+        ["mod+alt+L", "按括号层级重新缩进"]
+      ]
+    },
+    {
+      title: "多行与选区",
+      items: [
+        ["alt+Up", "扩展选区（词 → 行 → 括号块）"],
+        ["alt+Down", "收缩选区"],
+        ["shift+alt+Up", "整行上移"],
+        ["shift+alt+Down", "整行下移"],
+        ["ctrl+shift+J", "与下一行合并"],
+        ["Tab", "缩进 / 整块缩进"],
+        ["shift+Tab", "反缩进"],
+        ["ctrl+M", "跳到配对括号"]
+      ]
+    },
+    {
+      title: "查找与导航",
+      items: [
+        ["mod+F", "查找"],
+        ["mod+R", "查找并替换"],
+        ["mod+G", "下一个匹配"],
+        ["shift+mod+G", "上一个匹配"],
+        ["mod+L", "跳到指定行"],
+        ["mod+shift+/", "打开这张速查表"]
+      ]
+    },
+    {
+      title: "输入辅助",
+      items: [
+        ["(", "自动补全右半边（[ { \" ' 同理）"],
+        ["Backspace", "空括号一次删两个"],
+        ["Enter", "沿用缩进 / 空括号展开三行"],
+        ["mod+Enter", "运行当前代码"]
+      ]
+    }
+  ];
+
+  var keysBuilt = false;
+  function fmtKey(spec) {
+    var names = {
+      Enter: "↵", Backspace: "⌫", Delete: "⌦", Up: "↑", Down: "↓",
+      Left: "←", Right: "→", Tab: "⇥", Escape: "Esc"
+    };
+    return spec.split("+").map(function (part) {
+      if (part === "mod") return TOP_KEYS;
+      if (part === "alt") return ALT_KEYS;
+      if (part === "shift") return SHIFT_KEYS;
+      if (part === "ctrl") return CTRL_KEYS;
+      return names[part] || part;
+    });
+  }
+
+  function buildKeys() {
+    if (keysBuilt) return;
+    keysBuilt = true;
+
+    var html = '<div class="keys-grid">';
+    KEY_GROUPS.forEach(function (group) {
+      html += '<div class="keys-group"><h3>' + escapeHtml(group.title) + "</h3>";
+      group.items.forEach(function (item) {
+        html += '<div class="keys-row"><span class="k">';
+        fmtKey(item[0]).forEach(function (cap) {
+          html += "<kbd>" + escapeHtml(cap) + "</kbd>";
+        });
+        html += '</span><span class="d">' + escapeHtml(item[1]) + "</span></div>";
+      });
+      html += "</div>";
+    });
+    html += "</div>";
+    $("keysBody").innerHTML = html;
+    $("keysUndoKbd").textContent = IS_MAC ? "⌘Z" : "Ctrl+Z";
+  }
+
+  function openKeys() { buildKeys(); $("keysModal").classList.add("open"); }
+  function closeKeys() { $("keysModal").classList.remove("open"); }
+
+  $("helpBtn").addEventListener("click", openKeys);
+  $("keysClose").addEventListener("click", closeKeys);
+  $("keysOk").addEventListener("click", closeKeys);
+  $("keysModal").addEventListener("click", function (e) {
+    if (e.target === $("keysModal")) closeKeys();
+  });
+
+  /* 文档级兜底：焦点在查找框 / 跳转框 / 页面空白处时也能响应，
+   * 编辑器自己处理过的按键已经 preventDefault，这里不会重复执行。 */
+  document.addEventListener("keydown", function (e) {
+    if (e.defaultPrevented) return;
+
+    if (e.key === "Escape" && $("keysModal").classList.contains("open")) {
+      closeKeys();
+      e.preventDefault();
+      return;
+    }
+    if (e.key === "Escape") {
+      if (!findBar.hidden) { closeFind(); e.preventDefault(); return; }
+      if (!gotoBar.hidden) { closeGoto(); e.preventDefault(); return; }
+      return;
+    }
+
+    if ($("settingsModal").classList.contains("open")) return;
+    if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+
+    var ae = document.activeElement;
+    var tag = (ae && ae.tagName) || "";
+    // 焦点在别的输入框（标准输入、设置项）里就交还给浏览器，别抢 ⌘F
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) && ae !== codeEl &&
+      !findBar.contains(ae) && !gotoBar.contains(ae)) return;
+
+    var key = (e.key || "").toLowerCase();
+    if (key === "f") { e.preventDefault(); openFind("find"); }
+    else if (key === "r") { e.preventDefault(); openFind("replace"); }
+    else if (key === "g") { e.preventDefault(); findStep(e.shiftKey ? -1 : 1); }
+    else if (key === "l" && !e.shiftKey) { e.preventDefault(); openGoto(); }
+    else if (e.code === "Slash" && e.shiftKey) { e.preventDefault(); openKeys(); }
+  });
 
   /* =========================================================
    * 语言切换
