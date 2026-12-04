@@ -256,6 +256,7 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 | `⌘R` | 查找并替换（`↵` 替换当前，`⌘↵` 全部替换） |
 | `⌘G` / `⇧⌘G` | 下一个 / 上一个匹配 |
 | `⌘L` | 跳到指定行 |
+| `Home` / `End` | 跳到行首 / 行尾，只挪光标，不会带着视图上下滚（`⇧` 加选，`⌘`/`Ctrl` 到文首文末） |
 | `⌘⇧/` | 快捷键速查表 |
 
 输入辅助：

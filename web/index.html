@@ -2031,6 +2031,84 @@
     return isFinite(lh) && lh > 0 ? lh : 22;
   }
 
+  /* ---------- Home / End ---------- */
+
+  /* 原生的 Home / End 除了挪光标，还会顺手把视图滚一下：光标本来在可视
+   * 区里也照样往上/往下顶一段，Windows 上的 Chrome 有时干脆整页滚到底。
+   * 这里把这两个键接管过来——光标自己算，纵向滚动一概不动，只在长行上
+   * 横向补一点，保证光标不会跑到可视区外面去。 */
+
+  var caretProbe = null;   // 量光标横向位置用的隐藏标尺
+
+  /** 光标在第 pos 处时，从行首到光标的横向像素宽度。 */
+  function caretXAt(text, pos) {
+    if (!caretProbe) {
+      caretProbe = document.createElement("span");
+      caretProbe.setAttribute("aria-hidden", "true");
+      caretProbe.style.cssText = "position:absolute;top:-9999px;left:0;visibility:hidden;" +
+        "pointer-events:none;display:inline-block;white-space:pre;margin:0;padding:0;border:0;";
+      document.body.appendChild(caretProbe);
+    }
+    // 标尺必须和 textarea 用同一套字体 / 制表位，量出来才对得上
+    var cs = getComputedStyle(codeEl);
+    var st = caretProbe.style;
+    st.fontFamily = cs.fontFamily;
+    st.fontSize = cs.fontSize;
+    st.fontWeight = cs.fontWeight;
+    st.fontStyle = cs.fontStyle;
+    st.letterSpacing = cs.letterSpacing;
+    st.tabSize = cs.tabSize;
+    caretProbe.textContent = text.slice(lineStartAt(text, pos), pos);
+    return caretProbe.getBoundingClientRect().width;
+  }
+
+  /** 只横向把光标挪进可视区；纵向刻度保持不动。 */
+  function revealCaretX(text, pos) {
+    var pad = parseFloat(getComputedStyle(codeEl).paddingLeft) || 0;
+    var x = pad + caretXAt(text, pos);          // 未滚动时光标距内容左边的距离
+    var viewLeft = codeEl.scrollLeft;
+    var viewWidth = codeEl.clientWidth;         // 已经扣掉滚动条
+    var next = viewLeft;
+    if (x < viewLeft) next = Math.max(0, x - pad);
+    else if (x > viewLeft + viewWidth - pad) next = x - viewWidth + pad;
+    else return;
+    codeEl.scrollLeft = next;
+    syncScroll();
+  }
+
+  /** Home / End：⇧ 加选，⌘/Ctrl 跳到文首文末；全程不纵向滚动。 */
+  function homeEndKey(isEnd, shift, toDoc) {
+    var text = codeEl.value;
+    var s = codeEl.selectionStart, e = codeEl.selectionEnd;
+    var dir = codeEl.selectionDirection || "none";
+    // 有选区时按浏览器记住的方向认光标在哪一端；没方向信息就当成正向
+    var caret = dir === "backward" ? s : e;
+    var anchor = shift ? (dir === "backward" ? e : s) : caret;
+
+    var target;
+    if (toDoc) target = isEnd ? text.length : 0;
+    else if (isEnd) target = lineEndAt(text, caret);
+    else target = lineStartAt(text, caret);
+
+    var top = codeEl.scrollTop;
+
+    if (shift) {
+      codeEl.setSelectionRange(Math.min(anchor, target), Math.max(anchor, target),
+        target < anchor ? "backward" : "forward");
+    } else {
+      codeEl.setSelectionRange(target, target);
+    }
+
+    // 行内跳转：光标还在同一行，纵向本该原地不动，浏览器滚了就拉回来。
+    // 文首文末跳转是真换行，该滚还得滚，交给 revealCaret()。
+    if (toDoc) { revealCaret(); revealCaretX(text, target); }
+    else {
+      if (codeEl.scrollTop !== top) codeEl.scrollTop = top;
+      revealCaretX(text, target);
+      syncScroll();
+    }
+  }
+
   /* ---------- 删除行 / 另起一行 ---------- */
 
   /** ⌘⌫：删掉光标所在行（有选区就删整个选区覆盖的行）。 */
@@ -2377,6 +2455,11 @@
       e.preventDefault(); jumpToMatch(); return;
     }
 
+    // Home / End：只管把光标挪到行首 / 行尾，不让浏览器顺手滚动视图
+    if (!alt && (key === "Home" || key === "End")) {
+      e.preventDefault(); homeEndKey(key === "End", shift, mod); return;
+    }
+
     // 缩进 / 换行 / 退格 / 括号配对
     if (key === "Tab" && !mod && !alt) { e.preventDefault(); tabKey(shift); return; }
     if (key === "Enter" && !mod && !alt) { smartNewline(e); return; }
@@ -2663,6 +2746,7 @@
         ["mod+G", "下一个匹配"],
         ["shift+mod+G", "上一个匹配"],
         ["mod+L", "跳到指定行"],
+        ["Home / End", "行首 / 行尾，只挪光标不滚动视图（⇧ 加选，⌘/Ctrl 到文首文末）"],
         ["mod+shift+/", "打开这张速查表"]
       ]
     },
