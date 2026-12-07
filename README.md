@@ -11,6 +11,84 @@
 
 ---
 
+## 平台支持与依赖
+
+> **只支持 Linux。** 这个服务的价值是「在沙箱里真正执行程序」，而真实执行依赖
+> `bubblewrap` 的 namespace 与 cgroup v2 的限额 —— 两者都是 Linux 独有的宿主能力。
+> macOS / Windows 只能当**构建机**（交叉编译出 Linux 静态二进制），不能当运行宿主。
+
+| 场景 | 支持情况 |
+| --- | --- |
+| Linux x86_64（云服务器 / 容器） | ✅ 唯一验收通过的运行环境 |
+| Linux aarch64 | ✅ 已发布静态二进制，沿用同一套 Linux 集成测试 |
+| macOS / Windows | ⚠️ 仅作构建机：`--backend mock` 可联调协议；`--backend nsk` 能力不足，请求被 `422 NSK3000` |
+| WSL2 / 其他 Linux 变体 | ⚠️ 未验收：取决于 cgroup v2 委派与 user namespace 是否开放 |
+
+### 运行期依赖（部署到 Linux 宿主）
+
+静态二进制里只有服务自身与 Rust / musl 依赖；下面这些是**宿主操作系统能力**，必须单独装好，
+并且让沙箱看得见：
+
+| 依赖 | 用途 | 缺失时的表现 |
+| --- | --- | --- |
+| `bubblewrap`（`bwrap`） | 文件系统 / 网络 / PID 等 namespace 隔离（`--unshare-all` 探针） | `/api/run` 直接 `422 NSK3000`，不会裸跑 |
+| cgroup v2 + `cpu` / `memory` / `pids` 控制器（含委派） | CPU 时间、内存、进程数限额与 OOM / PID 证据 | 限额类能力 `failed`，相关请求被拒 |
+| `gcc` + `binutils`（`ld`） | 编译 C | C 用例编译失败 |
+| `g++` + `libstdc++` 头文件 | 编译 C++ | C++ 用例编译失败 |
+| `python3` | 运行 Python | Python 用例失败 |
+| `node` | 运行 JavaScript | Node 用例失败 |
+| `go` | 编译 Go | Go 用例编译失败 |
+| JDK 27（`javac` / `jar` / `java`） | 编译与运行 Java | 报 `release version 27 not supported` |
+| `rustc` | 编译 Rust | Rust 用例编译失败 |
+
+Debian / Ubuntu：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y bubblewrap build-essential binutils python3 nodejs golang
+# JDK 27 视发行版源而定；版本更低时 Java 用例会编译失败
+```
+
+Fedora / RHEL：
+
+```bash
+sudo dnf install -y bubblewrap gcc gcc-c++ binutils python3 nodejs golang
+```
+
+三条硬约束（踩过坑，写在这里省事）：
+
+1. **工具链必须落在 `/usr/bin` 或 `/usr/local/bin`。** 沙箱只把 `/usr` 只读挂进来，
+   `~/.cargo/bin`、`~/.nvm/...` 这类用户目录不在挂载范围内 —— 装在 home 下等于没装。
+2. **`/etc` 在沙箱里是空 tmpfs**（只额外挂 `ld.so.cache` 与 `localtime`）。`/usr/bin/ld` 若是
+   `→ /etc/alternatives/ld` 的符号链接（Fedora 默认），进沙箱就是断链，`gcc` 链接阶段报
+   `collect2: fatal error: cannot find 'ld'`；宿主侧
+   `sudo ln -sf "$(readlink -f /etc/alternatives/ld)" /usr/bin/ld` 可绕开。
+3. **cgroup v2 必须能被服务进程写入。** systemd 托管就配 `Delegate=yes`，直接跑就用 root；
+   否则 `lifecycle.cancel=failed`，取消与限额都不可靠。
+
+装完先自检，`capabilities` 全为 `available` 才算真的能判题：
+
+```bash
+curl -s localhost:5050/api/config | jq '.capabilities'
+```
+
+### 构建期依赖（从源码编译）
+
+| 依赖 | 用途 |
+| --- | --- |
+| Rust `1.85+`（`rust-toolchain.toml` 固定 stable + `rustfmt` + `clippy`） | 编译 workspace |
+| NSK 内核仓库检出在 `../erustcn` | `Cargo.toml` 里是 path 依赖，缺了直接编不过 |
+| `zig`（仅交叉构建静态二进制时需要） | 作为 musl 链接器驱动，见「单二进制部署」 |
+| `curl` + `jq`（仅自检脚本） | `dev/smoke/curl-tests.sh` |
+| `docker`（仅 Linux 集成测试） | `dev/linux-it/run.sh` 起特权容器 |
+
+```bash
+git clone <nsk-repo> ../erustcn      # 与 rust-judge 同级
+cargo build --release
+```
+
+---
+
 ## 当前状态：Phase 1 + 真实内核后端已接入
 
 默认启动的是**真实内核**（`--backend nsk`，P0-4 起成为默认值）：`/api/run` 会真正在
@@ -67,6 +145,9 @@ flowchart TB
     NSK --> RT["nsk-runtime<br/>SandboxManager"]
     RT --> PROV["Linux / macOS / Windows Provider"]
 ```
+
+> 图中的 macOS / Windows provider 是**内核自身**的 provider 集合；本服务只在 Linux provider
+> 上验收通过，其余平台不支持真实执行（见「平台支持与依赖」）。
 
 ### crate 边界
 
@@ -135,6 +216,9 @@ rust-judge/
 
 ## 快速开始
 
+**以下步骤在 Linux 上执行**（依赖清单见上一节「平台支持与依赖」）；其他平台只能交叉构建
+出 Linux 二进制，无法在这里跑真实执行。
+
 需要 Rust `1.85+`（NSK crate 用 edition 2024；本地实测为 `1.96`）。
 
 真实内核后端依赖 NSK 仓库，默认按同级目录检出（`../erustcn`）：
@@ -172,7 +256,7 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 ```
 
 **边界要说清楚**：这个“单二进制”覆盖的是**后端服务自身的代码与 Rust/musl 依赖**。
-下面三样是宿主操作系统能力，不属于可以编进 Rust ELF 的东西：
+下面三样是宿主操作系统能力，不属于可以编进 Rust ELF 的东西（完整清单见「平台支持与依赖」）：
 
 - `bubblewrap`（`bwrap`）：仍需在服务器 `PATH` 中；
 - cgroup v2 委派与 `cpu/memory/pids` 控制器：由内核与 systemd 配置决定；
