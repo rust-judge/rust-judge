@@ -38,7 +38,7 @@
 | `python3` | 运行 Python | Python 用例失败 |
 | `node` | 运行 JavaScript | Node 用例失败 |
 | `go` | 编译 Go | Go 用例编译失败 |
-| JDK 25（`javac` / `jar` / `java`） | 编译与运行 Java | 报 `release version 25 not supported` |
+| JDK 25（`javac` / `jar` / `java`） | 编译与运行 Java，[装法见下文](#jdk-25-的安装) | 报 `release version 25 not supported` |
 | `rustc` | 编译 Rust | Rust 用例编译失败 |
 
 Debian / Ubuntu：
@@ -46,13 +46,16 @@ Debian / Ubuntu：
 ```bash
 sudo apt-get update
 sudo apt-get install -y bubblewrap build-essential binutils python3 nodejs golang
-# JDK 25 视发行版源而定；版本更低时 Java 用例会编译失败
+# JDK 25：较老的发行版源里没有，装不上就看「JDK 25 的安装」
+sudo apt-get install -y openjdk-25-jdk-headless
 ```
 
 Fedora / RHEL：
 
 ```bash
 sudo dnf install -y bubblewrap gcc gcc-c++ binutils python3 nodejs golang
+# JDK 25：Fedora 43 起有 java-25-openjdk-devel；RHEL 9 源里最高到 21，走 tarball
+sudo dnf install -y java-25-openjdk-devel
 ```
 
 三条硬约束（踩过坑，写在这里省事）：
@@ -71,6 +74,80 @@ sudo dnf install -y bubblewrap gcc gcc-c++ binutils python3 nodejs golang
 ```bash
 curl -s localhost:5050/api/config | jq '.capabilities'
 ```
+
+### JDK 25 的安装
+
+Java 用例固定按 `--release 25` 编译（`web/index.html` 与 `backend/nsk.rs` 的 `WARMUP_SCRIPTS`
+写的是同一个版本号），所以宿主必须是 **JDK 25**；装成 21 / 17 会在编译期直接报
+
+```
+error: release version 25 not supported
+```
+
+要的是 **JDK 而不是 JRE**：`javac` 编译、`jar` 把 class 打成名字固定为 `a` 的 jar、`java -jar a`
+运行，三个都得在沙箱的 `PATH` 里。判题宿主装 headless 包就够，不必装带 AWT 的完整版。
+
+#### 方式一：发行版包（省事）
+
+Debian 13（trixie）/ Ubuntu 25.10 及以后的官方源里有 `openjdk-25-jdk-headless`（在 main / universe）：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y openjdk-25-jdk-headless
+```
+
+Fedora 43 及以后：
+
+```bash
+sudo dnf install -y java-25-openjdk-devel
+```
+
+老发行版（Debian 12、RHEL 9 等）源里没有这个包；Ubuntu 24.04 这类 LTS 要看源里回填了没有，
+先 `apt-cache policy openjdk-25-jdk-headless` 查一下，查不到就直接用方式二。
+
+包会把 JDK 落到 `/usr/lib/jvm/java-25-openjdk-amd64`（aarch64 是 `-aarch64`，Fedora 是
+`/usr/lib/jvm/java-25-openjdk`），再在 `/usr/bin/javac` 上挂一条 `→ /etc/alternatives/javac` 的
+链。**这条链在沙箱里是断的**（`/etc` 是空 tmpfs，同上面第 2 条硬约束），所以包管理装完还得补一条
+直连软链：
+
+```bash
+JDK=/usr/lib/jvm/java-25-openjdk-amd64    # aarch64 换成 -aarch64；Fedora 换成 /usr/lib/jvm/java-25-openjdk
+for b in javac jar java; do sudo ln -sf "$JDK/bin/$b" "/usr/local/bin/$b"; done
+```
+
+放进 `/usr/local/bin` 而不是覆盖 `/usr/bin`：沙箱固定 PATH 里 `/usr/local/bin` 排在 `/usr/bin`
+前面，既能压过那条断链，也不用和 `update-alternatives`、包升级抢同一个文件。
+
+#### 方式二：Adoptium Temurin 25 tarball（推荐给判题宿主）
+
+发行版包把一部分运行时配置放在 `/etc/java-25-openjdk/`，沙箱里同样看不见；Temurin 的配置全在
+`conf/` 目录内自包含，不依赖 `/etc`，也不会被 `update-alternatives` 或包升级改掉。x86_64：
+
+```bash
+curl -fL -o /tmp/jdk25.tar.gz \
+  "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse"
+sudo mkdir -p /usr/local/lib/jdk-25
+sudo tar -xzf /tmp/jdk25.tar.gz -C /usr/local/lib/jdk-25 --strip-components=1
+for b in javac jar java; do sudo ln -sf "/usr/local/lib/jdk-25/bin/$b" "/usr/local/bin/$b"; done
+```
+
+aarch64 只要把 URL 里的 `x64` 换成 `aarch64`。`latest/25/ga` 会跟着 25 的补丁版本走，重装一次就
+算升级（软链指向同一个 `bin/`，不用改）。
+
+#### 验证
+
+按沙箱的态度验：用 `env -i` 清掉环境变量，别拿交互 shell 里 `export PATH` 过的 `javac` 自欺欺人。
+
+```bash
+env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin javac --version
+# javac 25.0.x
+env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin java -jar /dev/null
+# 报 Unable to access jarfile 是正常的：能报这句说明 JVM 自己起来了
+```
+
+最后看服务的预热日志（默认启动即预热，见「工具链预热」）：`toolchain=javac elapsed_ms=... "toolchain warmed"`
+说明沙箱里真的能编译；出现 `toolchain not installed on this host` 就是没挂进沙箱 —— 回去查软链是否
+指向真实路径、`javac` 是否落在 `/usr/local/bin` 或 `/usr/bin`。
 
 ### 构建期依赖（从源码编译）
 
@@ -299,11 +376,11 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 
 宿主必须把工具链装在沙箱可见的 `PATH` 里（`/usr/bin` 或 `/usr/local/bin`；`~/.cargo/bin` 这类
 用户目录不挂载）。沙箱用 `--clearenv` 清空环境变量并使用固定 PATH，不加载 shell profile：
-手动解压安装的 JDK 只在交互 shell 里 `export PATH` 是不够的，还得在 `/usr/bin` 下给 `javac` /
-`jar` / `java` 建软链接指向 JDK 的 `bin/`。可用
+手动解压安装的 JDK 只在交互 shell 里 `export PATH` 是不够的，还得给 `javac` / `jar` / `java` 建
+软链接指向 JDK 的 `bin/`（放 `/usr/local/bin` 最稳）。可用
 `env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin javac --version` 验证。
 Java 要求 JDK 25：版本更低时编译会报 `release version 25 not supported`，需要安装 JDK 25，
-或同步修改 `web/index.html` 与 `WARMUP_SCRIPTS` 里的 `--release` 参数。
+或同步修改 `web/index.html` 与 `WARMUP_SCRIPTS` 里的 `--release` 参数。装法见「[JDK 25 的安装](#jdk-25-的安装)」。
 服务启动后会在后台预热上述工具链；日志里的 `toolchain not installed` 表示宿主缺该工具链，
 对应用例会按原有语义失败（编译失败 / `422`），不会被静默降级。
 
