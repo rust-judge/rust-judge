@@ -374,6 +374,24 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 编译型语言统一走「编译 → 缓存产物 `a` → 用 `fileId` 二次运行」两段请求，汇报的耗时/内存只属于
 被测程序：Go 产出二进制，Java 把 class 打成 `a` 这个 jar 后用 `java -jar a` 运行。
 
+#### 按语言的内存下限
+
+内核把 `memory_limit` **同时当作虚拟地址空间上限**（不是只看 RSS）。Go / Node / JVM 在启动阶段
+就要预留远超实际用量的虚拟内存，限额给低了它们连初始化都过不去，表现为判题失败而不是 OOM：
+
+| 运行时 | 启动期要预留 | 限额过低时的报错 | 前端下限 |
+| --- | --- | --- | --- |
+| Go | page summary | `fatal error: failed to reserve page summary memory` | 1024 MB |
+| Node | JIT CodeRange | `Fatal process OOM in Failed to reserve virtual memory for CodeRange` | 1024 MB |
+| JVM | compressed class space（默认 1 GB）+ metaspace + code cache | `Could not allocate compressed class space` / `Failed to reserve memory ... mark stack` | 4096 MB |
+
+所以 `web/index.html` 的 `LANGS` 里给这三种语言标了 `minMemMB`，实际下发的限额取
+`max(设置里的值, 该语言下限)`，运行结果右上角的「限额」显示的就是真正下发的那一组数字。
+C / C++ / Python / Rust 没有这个下限，默认 256 MB 就够。
+
+实测数据（同一台宿主，`--release` 与工具链不变，只改 `memory_limit_bytes`）：Go 在 256 MB 必失败、
+1024 MB 通过；Node 在 256 MB 必失败、1024 MB 通过；JVM 在 1 GB / 2 GB 都起不来、4 GB 才能初始化。
+
 宿主必须把工具链装在沙箱可见的 `PATH` 里（`/usr/bin` 或 `/usr/local/bin`；`~/.cargo/bin` 这类
 用户目录不挂载）。沙箱用 `--clearenv` 清空环境变量并使用固定 PATH，不加载 shell profile：
 手动解压安装的 JDK 只在交互 shell 里 `export PATH` 是不够的，还得给 `javac` / `jar` / `java` 建

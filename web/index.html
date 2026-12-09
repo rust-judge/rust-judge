@@ -1193,7 +1193,7 @@
         </div>
         <div class="field">
           <label for="fMem">内存限制（MB）</label>
-          <input id="fMem" type="number" min="16" max="1024" step="16" />
+          <input id="fMem" type="number" min="16" max="4096" step="16" />
         </div>
       </div>
 
@@ -1294,6 +1294,9 @@
     },
     go: {
       label: "Go 1.27", file: "main.go", syntax: "go",
+      // Go 运行时启动时要预留 page summary 的虚拟地址空间，256 MB 直接
+      // "fatal error: failed to reserve page summary memory"。
+      minMemMB: 1024,
       // 沙箱不挂载 $HOME：显式给出绝对 GOCACHE，否则 go build 找不到缓存目录。
       // 单文件编译不需要 go.mod，GO111MODULE=off 避免查找模块。
       compile: "GOCACHE=/tmp/nsk-go-build GO111MODULE=off go build -o a main.go",
@@ -1330,6 +1333,11 @@
     },
     java: {
       label: "Java 25", file: "Main.java", syntax: "java",
+      // JVM 除了堆还要预留 compressed class space（默认 1 GB）、metaspace 与
+      // code cache，地址空间给小了连 VM 初始化都过不去：
+      // 1 GB 报 "Failed to reserve memory ... mark stack"，2 GB 报
+      // "Could not allocate compressed class space"，4 GB 才能起来。
+      minMemMB: 4096,
       // 与 C++/Rust 一样只缓存一个产物：把 class 打成名为 a 的 jar，
       // 运行阶段就能直接复用现有 fileId 流程（java -jar a）。
       compile: "mkdir -p classes && javac --release 25 -encoding UTF-8 -d classes Main.java && (cd classes && jar cfe ../a Main .)",
@@ -1418,6 +1426,9 @@
     },
     javascript: {
       label: "JavaScript (Node)", file: "main.js", syntax: "javascript",
+      // Node 启动时要为 JIT 预留 CodeRange 的虚拟地址空间，256 MB 直接
+      // "Fatal process OOM in Failed to reserve virtual memory for CodeRange"。
+      minMemMB: 1024,
       compile: null,
       run: "exec node main.js",
       code: [
@@ -3144,7 +3155,7 @@
       server: server.replace(/\/+$/, ""),
       token: $("fToken").value.trim(),
       timeMs: clampNum($("fTime").value, 100, 15000, 2000),
-      memMB: clampNum($("fMem").value, 16, 1024, 256),
+      memMB: clampNum($("fMem").value, 16, 4096, 256),
       fontSize: clampNum($("fFont").value, 11, 18, 13.5)
     };
   }
@@ -3153,6 +3164,20 @@
     var n = parseFloat(v);
     if (!isFinite(n)) return dflt;
     return Math.min(max, Math.max(min, n));
+  }
+
+  // 内核把 memory_limit 同时当作地址空间上限，而 Go / Node / JVM 启动时就要预留
+  // 远超实际 RSS 的虚拟内存（page summary / CodeRange / compressed class space）。
+  // 限额低于运行时下限时它们连初始化都过不去，所以这里按语言兜一个下限：
+  // 设置里填得更小时按语言下限执行，填得更大时以设置为准。
+  function langMemFloor() {
+    var lang = LANGS[state.lang];
+    return (lang && lang.minMemMB) || 0;
+  }
+
+  function effectiveMemMB(compileStage) {
+    var base = compileStage ? settings.compileMemMB : settings.memMB;
+    return Math.max(base, langMemFloor());
   }
 
   $("testBtn").addEventListener("click", function () {
@@ -3308,7 +3333,7 @@
           stdin: "",
           cpuMs: settings.compileMs,
           wallMs: settings.compileMs,
-          memMB: settings.compileMemMB
+          memMB: effectiveMemMB(true)
         }));
       }).then(function (resp) {
         compileResp = resp;
@@ -3339,7 +3364,7 @@
         stdin: stdinEl.value,
         cpuMs: settings.timeMs,
         wallMs: settings.timeMs,
-        memMB: settings.memMB
+        memMB: effectiveMemMB(false)
       }));
     }).then(function (resp) {
       renderResult(resp, compileResp);
@@ -3551,7 +3576,7 @@
     $("mCompile").textContent = fmtTime(resp.wall_time_ns);
     $("mCompileWrap").hidden = false;
     $("mExit").textContent = resp.exit_status === null || resp.exit_status === undefined ? "—" : resp.exit_status;
-    $("mLimit").textContent = settings.compileMs + " ms · " + settings.compileMemMB + " MB";
+    $("mLimit").textContent = settings.compileMs + " ms · " + effectiveMemMB(true) + " MB";
     metrics.hidden = false;
 
     $("cntCompile").hidden = false;
@@ -3582,7 +3607,7 @@
       $("mCompileWrap").hidden = true;
     }
 
-    $("mLimit").textContent = settings.timeMs + " ms · " + settings.memMB + " MB";
+    $("mLimit").textContent = settings.timeMs + " ms · " + effectiveMemMB(false) + " MB";
     metrics.hidden = false;
   }
 
