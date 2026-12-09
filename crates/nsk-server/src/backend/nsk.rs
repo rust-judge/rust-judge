@@ -117,7 +117,7 @@ const WARMUP_SCRIPTS: &[(&str, &str)] = &[
     // 与前端同一条 javac → jar → java 路径，把 JVM 启动也一并预热。
     (
         "javac",
-        "printf 'public class Main{public static void main(String[] a){}}' > Main.java && mkdir -p classes && javac --release 27 -encoding UTF-8 -d classes Main.java && (cd classes && jar cfe ../a Main .) && java -jar a",
+        "printf 'public class Main{public static void main(String[] a){}}' > Main.java && mkdir -p classes && javac --release 25 -encoding UTF-8 -d classes Main.java && (cd classes && jar cfe ../a Main .) && java -jar a",
     ),
     ("python3", "python3 -c pass"),
     ("node", "node -e 0"),

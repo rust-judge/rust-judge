@@ -38,7 +38,7 @@
 | `python3` | 运行 Python | Python 用例失败 |
 | `node` | 运行 JavaScript | Node 用例失败 |
 | `go` | 编译 Go | Go 用例编译失败 |
-| JDK 27（`javac` / `jar` / `java`） | 编译与运行 Java | 报 `release version 27 not supported` |
+| JDK 25（`javac` / `jar` / `java`） | 编译与运行 Java | 报 `release version 25 not supported` |
 | `rustc` | 编译 Rust | Rust 用例编译失败 |
 
 Debian / Ubuntu：
@@ -46,7 +46,7 @@ Debian / Ubuntu：
 ```bash
 sudo apt-get update
 sudo apt-get install -y bubblewrap build-essential binutils python3 nodejs golang
-# JDK 27 视发行版源而定；版本更低时 Java 用例会编译失败
+# JDK 25 视发行版源而定；版本更低时 Java 用例会编译失败
 ```
 
 Fedora / RHEL：
@@ -289,7 +289,7 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 | C++ | C++ 17 | `main.cpp` | `g++`（`-std=c++17`） |
 | C | C 11 | `main.c` | `gcc`（`-std=c11`） |
 | Go | Go 1.27 | `main.go` | `go`（单文件编译，显式 `GOCACHE=/tmp/nsk-go-build`） |
-| Java | Java 27 | `Main.java` | JDK 27 的 `javac` / `jar` / `java`（`--release 27`） |
+| Java | Java 25 | `Main.java` | JDK 25 的 `javac` / `jar` / `java`（`--release 25`） |
 | Python | Python 3 | `main.py` | `python3` |
 | Rust | Rust 2021 | `main.rs` | `rustc`（`--edition 2021`） |
 | JavaScript | Node | `main.js` | `node` |
@@ -298,8 +298,12 @@ dist/nsk-server-aarch64-linux-musl  # ELF 64-bit ARM aarch64, statically linked,
 被测程序：Go 产出二进制，Java 把 class 打成 `a` 这个 jar 后用 `java -jar a` 运行。
 
 宿主必须把工具链装在沙箱可见的 `PATH` 里（`/usr/bin` 或 `/usr/local/bin`；`~/.cargo/bin` 这类
-用户目录不挂载）。Java 要求 JDK 27：版本更低时编译会报 `release version 27 not supported`，
-需要安装 JDK 27，或同步修改 `web/index.html` 与 `WARMUP_SCRIPTS` 里的 `--release` 参数。
+用户目录不挂载）。沙箱用 `--clearenv` 清空环境变量并使用固定 PATH，不加载 shell profile：
+手动解压安装的 JDK 只在交互 shell 里 `export PATH` 是不够的，还得在 `/usr/bin` 下给 `javac` /
+`jar` / `java` 建软链接指向 JDK 的 `bin/`。可用
+`env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin javac --version` 验证。
+Java 要求 JDK 25：版本更低时编译会报 `release version 25 not supported`，需要安装 JDK 25，
+或同步修改 `web/index.html` 与 `WARMUP_SCRIPTS` 里的 `--release` 参数。
 服务启动后会在后台预热上述工具链；日志里的 `toolchain not installed` 表示宿主缺该工具链，
 对应用例会按原有语义失败（编译失败 / `422`），不会被静默降级。
 

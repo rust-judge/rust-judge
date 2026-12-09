@@ -1329,10 +1329,10 @@
       ].join("\n")
     },
     java: {
-      label: "Java 27", file: "Main.java", syntax: "java",
+      label: "Java 25", file: "Main.java", syntax: "java",
       // 与 C++/Rust 一样只缓存一个产物：把 class 打成名为 a 的 jar，
       // 运行阶段就能直接复用现有 fileId 流程（java -jar a）。
-      compile: "mkdir -p classes && javac --release 27 -encoding UTF-8 -d classes Main.java && (cd classes && jar cfe ../a Main .)",
+      compile: "mkdir -p classes && javac --release 25 -encoding UTF-8 -d classes Main.java && (cd classes && jar cfe ../a Main .)",
       run: "exec java -jar a",
       code: [
         "import java.io.BufferedReader;",
