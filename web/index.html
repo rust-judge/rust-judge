@@ -1021,6 +1021,12 @@
 
     <div class="spacer"></div>
 
+    <button class="btn" id="formatBtn" title="格式化代码（⇧⌥F）· 有选区只排选中的行">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 6h16"/><path d="M4 10.5h9"/><path d="M4 15h16"/><path d="M4 19.5h9"/>
+      </svg>
+      格式化
+    </button>
     <button class="btn" id="resetBtn" title="恢复当前语言的内置示例">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
       重置示例
@@ -1041,7 +1047,7 @@
   <div class="panes" id="panes">
     <section class="pane pane-editor">
       <div class="pane-head">
-        <span class="tag" title="Tab 缩进 · Shift+Tab 反缩进 · ⌘/ 注释 · ⇧⌥↑↓ 移动行 · ⌘D 复制行 · ⌘F 查找 · ⌘⇧/ 全部快捷键">源码</span>
+        <span class="tag" title="Tab 缩进 · Shift+Tab 反缩进 · ⌘/ 注释 · ⇧⌥↑↓ 移动行 · ⌘D 复制行 · ⌘F 查找 · ⇧⌥F 格式化 · ⌘⇧/ 全部快捷键">源码</span>
         <span class="file-name" id="fileName">main.cpp</span>
         <span class="meta" id="codeMeta">0 行</span>
       </div>
@@ -2329,64 +2335,479 @@
     renderEditor();
   }
 
-  /* ---------- 重新缩进（⇧⌘L 风格：只改行首空白，不动行内） ---------- */
+  /* =========================================================
+   * 格式化（⇧⌥F · 工具栏「格式化」）
+   *
+   * 前端没有编译器，猜错一次就是改坏代码（C++ 的 * 是一元还是二元、
+   * 模板尖括号、JS 的正则字面量、Python 靠缩进表达层级……），所以这里
+   * 只做能证明安全的事 —— 先做词法扫描：字符串 / 字符字面量 / 正则 /
+   * 注释整段认成一个原子记号，里面的字符一个都不动；再排版：
+   *
+   *   1. 行首按括号深度缩进；括号内的续行、宏的 `\` 续行各多一层
+   *   2. 行内连续空白压成一个（原文没有空白的位置不硬塞）
+   *   3. `, ;` 之后补一个空格，`) ] , ;` 之前不留空格，`{` 之前补空格
+   *   4. 清掉行尾空白、连续空行，文末补一个换行
+   *
+   * 多行字符串 / 模板串 / 块注释的续行整行原样保留 —— 只推状态，不排版。
+   * 改动仍走 applyEdit，一步 ⌘Z 就能退回去。
+   * ======================================================= */
 
-  function reindentBrace(text) {
+  /** 这些词后面跟 ( 时留一个空格：if (x) · return (x)；其余 f(x) 紧贴。 */
+  var FMT_PAREN_WORDS = {
+    "if": 1, "for": 1, "while": 1, "switch": 1, "catch": 1, "return": 1,
+    "throw": 1, "synchronized": 1, "with": 1
+  };
+  /** Go 的 var ( … ) / import ( … ) / const / type 分组：括号前要有空格。 */
+  var FMT_GO_GROUP_WORDS = { "var": 1, "import": 1, "const": 1, "type": 1 };
+  /** 这些词后面跟 { 时补一个空格：else { · do { · try { */
+  var FMT_BRACE_WORDS = { "else": 1, "do": 1, "try": 1, "finally": 1 };
+  /** 这些词后面出现 / 时按正则字面量认，而不是除号。 */
+  var FMT_REGEX_WORDS = {
+    "return": 1, "typeof": 1, "case": 1, "in": 1, "of": 1, "new": 1,
+    "delete": 1, "void": 1, "throw": 1, "else": 1, "do": 1, "yield": 1, "await": 1
+  };
+
+  function fmtWordChar(ch) {
+    if (!ch) return false;
+    if (/[0-9A-Za-z_$]/.test(ch)) return true;
+    // 中文标识符也算词，别按标点拆开
+    return ch.charCodeAt(0) > 0x7f && !/[\u3000-\u303f\uff00-\uffef]/.test(ch);
+  }
+
+  /** 扫一行：返回记号序列，并把状态（括号深度 / 多行串）推到行末。 */
+  function fmtScan(line, st, syntax) {
+    var py = syntax === "python";
+    var toks = [], i = 0, n = line.length;
+    var startDepth = st.depth, startParen = st.paren, macro = st.macro;
+    var rawKind = st.hold ? "held" : (st.block ? "block" : "held");
+    var formatted = true;
+
+    if (!line.trim()) {
+      st.macro = false;
+      return { toks: [], kind: st.hold ? "held" : "blank",
+               startDepth: startDepth, startParen: startParen, macro: macro,
+               caseLabel: false, caseLvl: st.caseLvl, switchDepth: st.switchDepth };
+    }
+
+    // 多行字符串 / 模板串的续行：整行不动，只把状态推到行尾
+    if (st.hold) {
+      formatted = false;
+      var hEnd = line.indexOf(st.hold, 0);
+      if (hEnd < 0) {
+        st.macro = false;
+        return { toks: null, kind: "held", startDepth: startDepth, startParen: startParen, macro: macro,
+               caseLabel: false, caseLvl: st.caseLvl, switchDepth: st.switchDepth };
+      }
+      i = hEnd + st.hold.length;
+      st.hold = null;
+    }
+
+    // 块注释的续行：整行不动，只找 */
+    if (st.block) {
+      formatted = false;
+      var bEnd = line.indexOf("*/", 0);
+      if (bEnd < 0) {
+        st.macro = false;
+        return { toks: null, kind: "block", startDepth: startDepth, startParen: startParen, macro: macro,
+               caseLabel: false, caseLvl: st.caseLvl, switchDepth: st.switchDepth };
+      }
+      i = bEnd + 2;
+      st.block = false;
+    }
+
+    while (i < n) {
+      var c = line.charAt(i), d = line.charAt(i + 1);
+
+      if (c === " " || c === "\t" || c === "\r") { toks.push({ k: "sp", v: c }); i++; continue; }
+
+      // 行注释
+      if (c === "/" && d === "/") { toks.push({ k: "cmt", v: line.slice(i) }); break; }
+      if (py && c === "#") { toks.push({ k: "cmt", v: line.slice(i) }); break; }
+
+      // 块注释：整个当一个原子，里面的字符不动；没收尾就一路到行尾
+      if (c === "/" && d === "*") {
+        var close = line.indexOf("*/", i + 2);
+        if (close < 0) { st.block = true; toks.push({ k: "cmt", v: line.slice(i) }); break; }
+        toks.push({ k: "cmt", v: line.slice(i, close + 2) });
+        i = close + 2; continue;
+      }
+
+      // Python 三引号字符串（可以跨行）
+      if (py && (c === "\"" || c === "'") && line.substr(i, 3) === c + c + c) {
+        var q3 = c + c + c;
+        var e3 = line.indexOf(q3, i + 3);
+        if (e3 < 0) { st.hold = q3; toks.push({ k: "str", v: line.slice(i) }); break; }
+        toks.push({ k: "str", v: line.slice(i, e3 + 3) });
+        i = e3 + 3; continue;
+      }
+
+      // Rust 的 r"…" / r#"…"#：内容不认转义，得单独扫
+      if (syntax === "rust" && c === "r" && !fmtWordChar(line.charAt(i - 1))) {
+        var rm = /^r(#*)"/.exec(line.slice(i));
+        if (rm) {
+          var rTerm = "\"" + rm[1];
+          var rEnd = line.indexOf(rTerm, i + rm[0].length);
+          if (rEnd < 0) { st.hold = rTerm; toks.push({ k: "str", v: line.slice(i) }); break; }
+          toks.push({ k: "str", v: line.slice(i, rEnd + rTerm.length) });
+          i = rEnd + rTerm.length; continue;
+        }
+      }
+
+      // C/C++ 的 R"delim(…)"：同上，结束标记带自定义分隔符
+      if ((syntax === "cpp" || syntax === "c") && c === "R" && d === "\"" &&
+          !fmtWordChar(line.charAt(i - 1))) {
+        var cm = /^R"([^()\\\s]{0,16})\(/.exec(line.slice(i));
+        if (cm) {
+          var cTerm = ")" + cm[1] + "\"";
+          var cEnd = line.indexOf(cTerm, i + cm[0].length);
+          if (cEnd < 0) { st.hold = cTerm; toks.push({ k: "str", v: line.slice(i) }); break; }
+          toks.push({ k: "str", v: line.slice(i, cEnd + cTerm.length) });
+          i = cEnd + cTerm.length; continue;
+        }
+      }
+
+      // 字符字面量 'x' / '\n'；Rust 的 'a 生命周期不是字符串
+      if (c === "'" && !py) {
+        if (d === "\\") {
+          var ce = line.indexOf("'", i + 3);
+          if (ce > 0) { toks.push({ k: "str", v: line.slice(i, ce + 1) }); i = ce + 1; continue; }
+        } else if (d !== "'" && line.charAt(i + 2) === "'") {
+          toks.push({ k: "str", v: line.slice(i, i + 3) }); i += 3; continue;
+        } else if (syntax === "rust" && fmtWordChar(d)) {
+          // 只有 Rust 有 'a / 'static 这种生命周期；JS 的 'abcd' 是多字符
+          // 字符串，得按下面的普通字符串扫，不然会把右引号一并吞掉
+          toks.push({ k: "punct", v: "'" }); i++; continue;
+        }
+      }
+
+      // 普通字符串（含 Go 的反引号、JS 的模板串）
+      if (c === "\"" || c === "'" || c === "`") {
+        var q = c, j = i + 1, qEnd = -1;
+        while (j < n) {
+          var cj = line.charAt(j);
+          if (cj === "\\") { j += 2; continue; }
+          if (cj === q) { qEnd = j; break; }
+          j++;
+        }
+        if (qEnd < 0) {
+          // 引号没在本行收尾（多行模板串、跨行字符串、或者就是漏了个引号）：
+          // 后面的行一律不排版，直到再遇到同一个引号 —— 宁可少排，不能改坏
+          st.hold = q;
+          toks.push({ k: "str", v: line.slice(i) });
+          break;
+        }
+        toks.push({ k: "str", v: line.slice(i, qEnd + 1) });
+        i = qEnd + 1; continue;
+      }
+
+      // JavaScript 的正则字面量 /ab+c/gi —— 里面的空格和 * + 不能碰
+      if (syntax === "javascript" && c === "/" && fmtRegexAllowed(toks)) {
+        var rk = i + 1, rOk = false, rCls = false;
+        while (rk < n) {
+          var rc = line.charAt(rk);
+          if (rc === "\\") { rk += 2; continue; }
+          if (rc === "[") rCls = true;
+          else if (rc === "]") rCls = false;
+          else if (rc === "/" && !rCls) { rOk = true; break; }
+          rk++;
+        }
+        if (rOk) {
+          rk++;
+          while (rk < n && /[a-z]/.test(line.charAt(rk))) rk++;
+          toks.push({ k: "str", v: line.slice(i, rk) });
+          i = rk; continue;
+        }
+      }
+
+      // :: -> => 连写的符号当一个原子，免得空格规则把 a->b 拆开
+      var two = line.substr(i, 2);
+      if (two === "::" || two === "->" || two === "=>") {
+        toks.push({ k: "punct", v: two }); i += 2; continue;
+      }
+
+      if (c === "(" || c === "[") st.paren++;
+      else if (c === ")" || c === "]") st.paren = Math.max(0, st.paren - 1);
+      else if (c === "{") st.depth++;
+      else if (c === "}") st.depth = Math.max(0, st.depth - 1);
+
+      // 词（标识符、数字都走这里，3.14 会被拆成 3 . 14，靠空格规则还原）
+      if (fmtWordChar(c)) {
+        var w = i;
+        while (i < n && fmtWordChar(line.charAt(i))) i++;
+        toks.push({ k: "word", v: line.slice(w, i) });
+        continue;
+      }
+
+      toks.push({ k: "punct", v: c });
+      i++;
+    }
+
+    st.macro = /\\[ \t]*$/.test(line);
+
+    // switch 里的 case / default 是标签：标签本身退回到 switch 块那层，
+    // 标签底下的语句再深一层（clang-format 的排法）。
+    var label = !py && /^(case\b|default\b)/.test(line.trim()) && line.indexOf(":") >= 0;
+    var caseLvl = st.caseLvl, switchDepth = st.switchDepth;
+    if (label) { st.caseLvl = 1; st.switchDepth = startDepth; }
+    else if (st.depth < st.switchDepth) st.caseLvl = 0;
+
+    return {
+      toks: formatted ? toks : null,
+      kind: formatted ? "code" : rawKind,
+      startDepth: startDepth, startParen: startParen, macro: macro,
+      caseLabel: label, caseLvl: caseLvl, switchDepth: switchDepth
+    };
+  }
+
+  /** 这个 / 更像正则开头还是除号。 */
+  function fmtRegexAllowed(toks) {
+    var last = null;
+    for (var i = toks.length - 1; i >= 0; i--) {
+      if (toks[i].k !== "sp") { last = toks[i]; break; }
+    }
+    if (!last) return true;                          // 行首
+    if (last.k === "word") return FMT_REGEX_WORDS[last.v] === 1;
+    if (last.k !== "punct") return false;            // 紧跟在字符串后面是除号
+    return /^[\(\[{,;:=!&|?+\-*%^~<>]$/.test(last.v) || last.v === "=>";
+  }
+
+  /** 两个记号之间要不要空格。原文有空白的地方最多给一个，没有的地方不硬塞。 */
+  function fmtGap(prev, cur, syntax) {
+    var pv = prev.v, cv = cur.v;
+    var pc = pv.charAt(pv.length - 1), cc = cv.charAt(0);
+    // C/C++ 的 -> 是成员访问，两侧不能有空格；Rust / Java / Python 的 -> 是返回箭头
+    var tightArrow = syntax === "cpp" || syntax === "c";
+
+    if (prev.k === "str" || cur.k === "str") {
+      return cur.sp && !(cc === "," || cc === ";" || cc === ")" || cc === "]");
+    }
+    if (cv === "=>") return true;
+    if (pv === "=>") return true;
+    if (cv === "::") return false;
+    if (pv === "::") return false;
+    if (cv === "->") return !tightArrow;
+    if (pv === "->") return !tightArrow;
+
+    if (cc === "," || cc === ";" || cc === ")" || cc === "]") return false;
+    if (cc === "}") return cur.sp;
+    // 冒号两侧一律沿用原文：`x : a`（range-for）、`a[1:2]`（切片）、
+    // `case 1:`、`{'k': a}` 各有一套写法，硬规定一边就会改坏另一边
+    if (cc === ":" || pc === ":") return cur.sp;
+    if (pc === "(" || pc === "[") return false;
+    if (pc === "," || pc === ";") return true;
+    if (pc === "}" && cur.k === "word") return true;  // } else / } while
+
+    if (cc === "{") {
+      // ) { 是绝大多数语言的写法；Foo{…} / []{…} / struct{…} 各有各的写法，沿用原文
+      if (pc === ")") return true;
+      if (prev.k === "word" && FMT_BRACE_WORDS[pv] === 1) return true;
+      return cur.sp;
+    }
+    if (cc === "(") {
+      if (prev.k === "word") {
+        if (FMT_PAREN_WORDS[pv] === 1) return true;
+        if (syntax === "go" && FMT_GO_GROUP_WORDS[pv] === 1) return true;
+        return false;
+      }
+      if (pc === ")" || pc === "]" || pc === "}") return false;
+      return cur.sp;
+    }
+    if (cur.k === "word" && prev.k === "word") return true;
+    return cur.sp;
+  }
+
+  /** 把一行里的记号按规则连起来；注释 / 字符串原样拼回去。 */
+  function fmtEmit(toks, syntax) {
+    var real = [], spWrap = "";
+    for (var i = 0; i < toks.length; i++) {
+      if (toks[i].k === "sp") { spWrap += toks[i].v; continue; }
+      real.push({ k: toks[i].k, v: toks[i].v, sp: spWrap !== "" && real.length > 0, ws: spWrap });
+      spWrap = "";
+    }
+
+    var out = "";
+    for (var j = 0; j < real.length; j++) {
+      var cur = real[j];
+      if (j > 0) {
+        // 行尾注释保留原来的对齐空白：格式化不该把一列 // 打散
+        if (cur.k === "cmt") out += cur.sp ? cur.ws : " ";
+        else if (fmtGap(real[j - 1], cur, syntax)) out += " ";
+      }
+      out += cur.v;
+    }
+    return out;
+  }
+
+  function fmtNewState() {
+    return { depth: 0, paren: 0, block: false, hold: null, macro: false, caseLvl: 0, switchDepth: 0 };
+  }
+
+  /** 排版一段文本。opts.base 是这段开头处的外围状态（只排选中行时用）。 */
+  function formatText(text, syntax, opts) {
+    opts = opts || {};
+    var py = syntax === "python";
+    var st = opts.base || fmtNewState();
     var lines = text.split("\n");
     var out = [];
-    var depth = 0, inBlock = false;
 
     for (var i = 0; i < lines.length; i++) {
-      var body = lines[i].replace(/[ \t]+$/, "").replace(/^[ \t]+/, "");
-      if (!body) { out.push(""); continue; }
+      var line = lines[i];
+      var res = fmtScan(line, st, syntax);
 
-      var first = body.charAt(0);
-      var lead = (first === "}" || first === ")" || first === "]") ? 1 : 0;
-      out.push(repeatStr(INDENT, Math.max(0, depth - lead)) + body);
+      if (res.kind === "blank") { out.push(""); continue; }
 
-      // 数这一层新增的括号深度：字符串和注释里的括号不算
-      var k = 0, quote = "";
-      while (k < body.length) {
-        var c = body.charAt(k), n = body.charAt(k + 1);
-        if (inBlock) {
-          if (c === "*" && n === "/") { inBlock = false; k += 2; continue; }
-          k++; continue;
+      // 行首缩进
+      var ind = "";
+      if (py) {
+        // Python：行首空白就是层级，一个字符都不能动（Tab 换 4 空格）
+        ind = (line.match(/^[ \t]*/) || [""])[0].replace(/\t/g, INDENT);
+      } else {
+        var head = line.replace(/^[ \t]+/, "");
+        var closeBrace = 0, closeParen = 0;
+        for (var h = 0; h < head.length; h++) {
+          var hc = head.charAt(h);
+          if (hc === "}") closeBrace++;
+          else if (hc === ")" || hc === "]") closeParen++;
+          else if (hc === "," || hc === ";") continue;
+          else break;
         }
-        if (quote) {
-          if (c === "\\") { k += 2; continue; }
-          if (c === quote) quote = "";
-          k++; continue;
+        var lvl = Math.max(0, res.startDepth - closeBrace);
+        if (res.startParen > 0) {
+          lvl += Math.max(0, Math.min(res.startParen, 2) - closeParen);   // 续行多一层
         }
-        if (c === "/" && n === "/" && !quote) break;
-        if (c === "/" && n === "*" && !quote) { inBlock = true; k += 2; continue; }
-        if (c === '"' || c === "`") { quote = c; k++; continue; }
-        if (c === "'") {
-          // 只有 'x' / '\n' 这种字符字面量算字符串，Rust 的 'a 生命周期不算
-          if (n === "\\" && body.charAt(k + 3) === "'") { k += 4; continue; }
-          if (n && body.charAt(k + 2) === "'") { k += 3; continue; }
-          k++; continue;
-        }
-        if (c === "{") depth++;
-        else if (c === "}") depth = Math.max(0, depth - 1);
-        k++;
+        // case 底下的语句深一层；但这个 } 是 switch 自己的收尾时，标签层要撤掉
+        var closesSwitch = closeBrace > 0 && (res.startDepth - closeBrace) < res.switchDepth;
+        if (!res.caseLabel && !closesSwitch) lvl += res.caseLvl;
+        if (res.macro) lvl += 1;                       // 宏的 \ 续行
+        ind = repeatStr(INDENT, lvl);
       }
+
+      if (res.kind === "held") { out.push(line); continue; }
+
+      if (res.kind === "block") {
+        // 块注释的续行：只重排行首，注释文字不动（* 对齐到上一行的 /* ）
+        var t = line.trim();
+        out.push(t ? ind + (t.charAt(0) === "*" ? " " : "") + t : "");
+        continue;
+      }
+
+      var body = opts.indentOnly ? line.trim() : fmtEmit(res.toks, syntax);
+      out.push(body ? ind + body : "");
     }
-    return out.join("\n");
+
+    if (opts.keepBlank) return out.join("\n");
+
+    // 连续空行压掉，去掉首尾空行，文末补一个换行。
+    // Python 顶格 def 之间按 PEP 8 留两条，其余语言留一条。
+    var maxBlank = py ? 2 : 1;
+    var kept = [], blankRun = 0;
+    for (var j = 0; j < out.length; j++) {
+      if (out[j] === "") {
+        blankRun++;
+        if (!kept.length || blankRun > maxBlank) continue;
+        kept.push(out[j]);
+        continue;
+      }
+      blankRun = 0;
+      kept.push(out[j]);
+    }
+    while (kept.length && kept[kept.length - 1] === "") kept.pop();
+    return kept.join("\n") + "\n";
   }
 
-  /** ⌥⌘L：按括号层级重排行首缩进。Python 靠缩进表达层级，不参与。 */
-  function reformat() {
-    if (LANGS[state.lang].syntax === "python") {
-      toast("Python 用缩进表达层级，暂不自动重排");
+  /** 只推状态不排版：算出某段前缀末尾的括号深度 / 多行串状态。 */
+  function fmtStateAt(text, syntax) {
+    var st = fmtNewState();
+    var lines = text.split("\n");
+    for (var i = 0; i < lines.length; i++) fmtScan(lines[i], st, syntax);
+    return st;
+  }
+
+  /** idx 所在行之前有多少条非空行 —— 空行会被压掉，用它当锚点最稳。 */
+  function fmtNonBlankBefore(text, idx) {
+    var n = 0, start = 0;
+    while (start < idx) {
+      var i = text.indexOf("\n", start);
+      if (i === -1 || i >= idx) break;
+      if (text.slice(start, i).trim()) n++;
+      start = i + 1;
+    }
+    return n;
+  }
+
+  /** 第 k 条非空行的行首下标（k 从 0 起）。 */
+  function fmtNthNonBlankStart(text, k) {
+    var seen = 0, start = 0, n = text.length;
+    while (start <= n) {
+      var i = text.indexOf("\n", start);
+      var end = i === -1 ? n : i;
+      if (text.slice(start, end).trim()) {
+        if (seen === k) return start;
+        seen++;
+      }
+      if (i === -1) break;
+      start = i + 1;
+    }
+    return -1;
+  }
+
+  /** 把旧文本里的光标位置映射到新文本（按「第几条非空行 + 列」认）。 */
+  function fmtMapCaret(oldText, newText, idx) {
+    if (idx <= 0) return 0;
+    var start = lineStartAt(oldText, idx);
+    var col = idx - start;
+    var oldIndent = (oldText.slice(start, lineEndAt(oldText, idx)).match(/^[ \t]*/) || [""])[0].length;
+    var ns = fmtNthNonBlankStart(newText, fmtNonBlankBefore(oldText, idx));
+    if (ns < 0) return Math.min(idx, newText.length);
+    var ne = lineEndAt(newText, ns);
+    var newIndent = (newText.slice(ns, ne).match(/^[ \t]*/) || [""])[0].length;
+    var c = Math.max(0, col + newIndent - oldIndent);
+    return ns + Math.min(c, ne - ns);
+  }
+
+  /** 格式化：有选区只排选中的整行，没有就整篇。mode="indent" 只动行首。 */
+  function formatCode(mode) {
+    var syntax = LANGS[state.lang].syntax;
+    var indentOnly = mode === "indent";
+    var text = codeEl.value;
+
+    if (indentOnly && syntax === "python") {
+      toast("Python 用缩进表达层级，不自动重排");
       return;
     }
-    var text = codeEl.value;
-    var next = reindentBrace(text);
-    if (next === text) { toast("缩进已经是规范的"); return; }
-    var caret = Math.min(codeEl.selectionStart, next.length);
-    applyEdit(0, text.length, next, caret, caret);
-    toast("已按括号层级重新缩进");
+    if (!text.trim()) { toast("还没有代码可以格式化"); return; }
+
+    var s = codeEl.selectionStart, e = codeEl.selectionEnd;
+    var whole = s === e;
+    var from = whole ? 0 : lineStartAt(text, s);
+    var to = whole ? text.length : lineEndAt(text, e);
+    if (to <= from) { whole = true; from = 0; to = text.length; }
+
+    var seg = text.slice(from, to);
+    var next = formatText(seg, syntax, {
+      base: from > 0 ? fmtStateAt(text.slice(0, from), syntax) : null,
+      indentOnly: indentOnly,
+      keepBlank: indentOnly
+    });
+    // 选中的片段末尾不带换行，别把换行塞进去
+    if (!whole) next = next.replace(/\n+$/, "");
+
+    if (next === seg) {
+      toast(indentOnly ? "缩进已经是规范的" : "格式已经是规范的");
+      return;
+    }
+
+    var ns = fmtMapCaret(seg, next, s - from);
+    var ne = (whole || s === e) ? ns : fmtMapCaret(seg, next, e - from);
+    applyEdit(from, to, next, from + ns, from + ne);
+
+    if (indentOnly) toast("已按括号层级重新缩进");
+    else if (syntax === "python") toast("已清理空白（Python 靠缩进表达层级，行首没动）");
+    else toast(whole ? "已格式化整篇" : "已格式化选中的行");
   }
+
+  /** ⌥⌘L：只重排行首缩进，行内一个字符都不动。 */
+  function reformat() { formatCode("indent"); }
 
   /* ---------- 块注释 ---------- */
 
@@ -2432,6 +2853,11 @@
 
     // 运行
     if (mod && !alt && key === "Enter") { e.preventDefault(); run(); return; }
+
+    // 格式化（⇧⌥F）。按 code 判断：macOS 按住 ⌥ 时 e.key 会变成特殊字符。
+    if (alt && shift && !mod && e.code === "KeyF") {
+      e.preventDefault(); formatCode("format"); return;
+    }
 
     // 注释 / 块注释 / 快捷键速查（⌘/ · ⌥⌘/ · ⇧⌘/）
     if (mod && e.code === "Slash") {
@@ -2768,7 +3194,8 @@
         ["mod+/", "行注释开关"],
         ["mod+alt+/", "块注释开关（/* … */）"],
         ["mod+shift+U", "切换大小写"],
-        ["mod+alt+L", "按括号层级重新缩进"]
+        ["shift+alt+F", "格式化：缩进 / 空格 / 空行"],
+        ["mod+alt+L", "只重排缩进，行内不动"]
       ]
     },
     {
@@ -2870,6 +3297,19 @@
     }
 
     if ($("settingsModal").classList.contains("open")) return;
+
+    // 格式化（⇧⌥F）：焦点不在编辑区时也响应。编辑区自己已经处理过
+    // （那边 preventDefault 了，开头就返回了），这里只管页面别处。
+    if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && e.code === "KeyF") {
+      var fEl = document.activeElement;
+      var fTag = (fEl && fEl.tagName) || "";
+      if (!/^(INPUT|TEXTAREA|SELECT)$/.test(fTag) || fEl === codeEl) {
+        e.preventDefault();
+        formatCode("format");
+      }
+      return;
+    }
+
     if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
 
     var ae = document.activeElement;
@@ -2922,6 +3362,8 @@
     applyLang(state.lang, true);
     toast("已恢复 " + LANGS[state.lang].label + " 示例代码");
   });
+
+  $("formatBtn").addEventListener("click", function () { formatCode("format"); });
 
   runBtn.addEventListener("click", function () { run(); });
 
