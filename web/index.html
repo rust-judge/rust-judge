@@ -281,7 +281,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 12px 16px 8px;
+    padding: 12px 16px;
   }
 
   .toolbar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; min-height: 36px; }
@@ -819,20 +819,6 @@
   }
   .diag-list .d-msg { color: var(--ink-soft); word-break: break-word; }
 
-  /* ---------- 状态栏 ---------- */
-  .statusbar {
-    flex: 0 0 auto;
-    display: flex; align-items: center; gap: 12px;
-    padding: 6px 18px 8px;
-    font-size: 11px;
-    color: var(--muted-2);
-    min-height: 26px;
-  }
-  .statusbar .sb-item { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
-  .statusbar .sb-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .statusbar code { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
-  .statusbar .right { margin-left: auto; }
-
   /* ---------- 设置弹窗 ---------- */
   .modal {
     position: fixed; inset: 0;
@@ -920,7 +906,7 @@
   /* ---------- 窄屏 ---------- */
   @media (max-width: 900px) {
     body { overflow: auto; }
-    .workspace { padding: 10px 10px 6px; }
+    .workspace { padding: 10px; }
     .panes { flex-direction: column; gap: 10px; }
     .pane-editor { width: auto; height: 46vh; }
     .divider { display: none; }
@@ -931,7 +917,6 @@
     .conn .conn-label { max-width: 120px; }
     .toolbar-note { display: none; }
     .btn-run .kbd { display: none; }
-    .statusbar .hide-sm { display: none; }
   }
 
   /* ---------- 小屏：顶栏只留状态圆点，避免图标被挤出可视区 ---------- */
@@ -1138,18 +1123,6 @@
       </div>
     </section>
   </div>
-
-  <footer class="statusbar">
-    <span class="sb-item hide-sm" id="sbProviderWrap" hidden>
-      <span>后端</span><code id="sbProvider">—</code>
-    </span>
-    <span class="sb-item">
-      <span>请求</span><code id="sbReq">—</code>
-    </span>
-    <span class="sb-item right hide-sm">
-      <span>rust-judge / nsk-server · REST /api/run</span>
-    </span>
-  </footer>
 </main>
 
 <!-- 设置 -->
@@ -3108,11 +3081,10 @@
     }
 
     if (info && info.provider) {
-      $("sbProviderWrap").hidden = false;
-      $("sbProvider").textContent = info.provider.name + " / " + info.provider.platform +
+      var sb = $("sbProvider");
+      // 状态栏已移除：日志/调试面板不存在时静默跳过，不影响连接状态。
+      if (sb) sb.textContent = info.provider.name + " / " + info.provider.platform +
         (info.provider.real_kernel ? "" : " · 桩");
-    } else {
-      $("sbProviderWrap").hidden = true;
     }
   }
 
@@ -3347,7 +3319,8 @@
 
     var requestId = "web-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
     state.lastReqId = requestId;
-    $("sbReq").textContent = requestId;
+    var sbReq = $("sbReq");
+    if (sbReq) sbReq.textContent = requestId;
 
     var langKey = state.lang;
     var hash = codeHash(code);
