@@ -1140,9 +1140,6 @@
   </div>
 
   <footer class="statusbar">
-    <span class="sb-item hide-sm">
-      <span>服务</span><code id="sbServer">—</code>
-    </span>
     <span class="sb-item hide-sm" id="sbProviderWrap" hidden>
       <span>后端</span><code id="sbProvider">—</code>
     </span>
@@ -2120,27 +2117,86 @@
     }
   }
 
-  /* ---------- 删除行 / 另起一行 ---------- */
+  /* ---------- 删除行 / 剪切行 / 另起一行 ---------- */
+
+  /** 光标（或选区）覆盖的整行：ls..le 是行文本，from..to 是要删掉的区间。 */
+  function lineBlock(text, start, end) {
+    var ls = lineStartAt(text, start);
+    var le = lineEndAt(text, end);
+    // 最后一行没有尾随换行：把前一行的换行一起删掉，否则会剩个空行
+    if (le === text.length) {
+      return ls === 0
+        ? { ls: ls, le: le, from: 0, to: text.length }
+        : { ls: ls, le: le, from: ls - 1, to: text.length };
+    }
+    return { ls: ls, le: le, from: ls, to: le + 1 };
+  }
 
   /** ⌘⌫：删掉光标所在行（有选区就删整个选区覆盖的行）。 */
   function deleteLine() {
     var text = codeEl.value;
     var start = codeEl.selectionStart, end = codeEl.selectionEnd;
-    var ls = lineStartAt(text, start);
-    var le = lineEndAt(text, end);
-    var from = ls, to;
+    var b = lineBlock(text, start, end);
+    var next = text.slice(0, b.from) + text.slice(b.to);
+    var caret = Math.max(b.from, Math.min(start - (b.to - b.from), next.length));
+    applyEdit(b.from, b.to, "", caret, caret);
+  }
 
-    if (le === text.length) {
-      // 最后一行没有尾随换行：把前一行的换行一起删掉，否则会剩个空行
-      if (ls === 0) { from = 0; to = text.length; }
-      else { from = ls - 1; to = text.length; }
-    } else {
-      to = le + 1;
+  /** 同步写剪贴板：http 页面没有 navigator.clipboard，靠它兜底。成功返回 true。 */
+  function copySync(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    var ok = false;
+    try {
+      ta.select();
+      ok = document.execCommand("copy");
+    } catch (err) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  /**
+   * ⌘X / Ctrl+X：没有选区时剪切整行，有选区时返回 false 交给浏览器原生剪切。
+   * 先复制成功再删，剪贴板被拒时宁可不动代码，也不让内容凭空消失。
+   */
+  function cutLine() {
+    var text = codeEl.value;
+    var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+    if (start !== end) return false;
+
+    var b = lineBlock(text, start, end);
+    var cut = text.slice(b.ls, b.le) + "\n";
+
+    function remove() {
+      // 剪贴板是异步的，落笔前重新按当前光标定位，防止期间内容已经变了
+      var cur = codeEl.value;
+      var at = Math.min(start, cur.length);
+      var blk = lineBlock(cur, at, at);
+      var next = cur.slice(0, blk.from) + cur.slice(blk.to);
+      var caret = Math.max(blk.from, Math.min(at - (blk.to - blk.from), next.length));
+      applyEdit(blk.from, blk.to, "", caret, caret);
+      toast("已剪切当前行");
     }
 
-    var next = text.slice(0, from) + text.slice(to);
-    var caret = Math.max(from, Math.min(start - (to - from), next.length));
-    applyEdit(from, to, "", caret, caret);
+    function fail() {
+      codeEl.focus();
+      codeEl.setSelectionRange(start, end);
+      toast("剪贴板不可用，当前行没有剪切");
+    }
+
+    if (copySync(cut)) { remove(); return true; }
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(cut).then(remove, fail);
+      return true;
+    }
+    fail();
+    return true;
   }
 
   /** ⇧↵：不拆当前行，在下方另起一行并把光标放上去。 */
@@ -2431,6 +2487,11 @@
     // 复制行（⌘D）
     if (mod && !alt && !shift && (key === "d" || key === "D")) {
       e.preventDefault(); duplicateLines(); return;
+    }
+
+    // 剪切行（⌘X / Ctrl+X）：没有选区就裁掉整行，有选区沿用浏览器原生剪切
+    if (mod && !alt && !shift && (key === "x" || key === "X")) {
+      if (cutLine()) { e.preventDefault(); return; }
     }
 
     // 删除行（macOS ⌘⌫ / Windows Ctrl+Y）
@@ -2727,6 +2788,7 @@
       title: "编辑",
       items: [
         ["mod+D", "复制当前行或选区"],
+        ["mod+X", "剪切当前行；有选区则剪切选区"],
         [IS_MAC ? "mod+Backspace" : "ctrl+Y", "删除当前行"],
         ["shift+Enter", "在下方另起一行"],
         ["mod+alt+Enter", "在上方另起一行"],
@@ -3045,7 +3107,6 @@
       label.textContent = "检测执行服务…";
     }
 
-    $("sbServer").textContent = apiBaseLabel();
     if (info && info.provider) {
       $("sbProviderWrap").hidden = false;
       $("sbProvider").textContent = info.provider.name + " / " + info.provider.platform +
@@ -3798,7 +3859,6 @@
     if (codeSaved === null) codeEl.value = LANGS[state.lang].code;
     renderEditor();
 
-    $("sbServer").textContent = apiBaseLabel();
     checkConnection(false);
   }
 
