@@ -58,6 +58,10 @@
     --match-ring: rgba(202, 138, 4, .45);
     --match-cur-bg: rgba(249, 115, 22, .42);
     --match-cur-ring: rgba(194, 65, 12, .7);
+    /* 代码提示浮层 */
+    --pop-bg: #ffffff;
+    --pop-sel: #eaf1ff;
+    --pop-shadow: 0 14px 34px rgba(16, 24, 40, .16), 0 2px 6px rgba(16, 24, 40, .06);
 
     /* 输出区 */
     --code-ink: #1f2833;
@@ -146,6 +150,10 @@
     --match-ring: rgba(250, 204, 21, .4);
     --match-cur-bg: rgba(249, 115, 22, .45);
     --match-cur-ring: rgba(251, 146, 60, .8);
+    /* 代码提示浮层 */
+    --pop-bg: #1a222c;
+    --pop-sel: #223350;
+    --pop-shadow: 0 18px 40px rgba(0, 0, 0, .55), 0 0 0 1px rgba(255, 255, 255, .03);
 
     --code-ink: #d7e0ea;
     --ph-icon-bg: #202a35;
@@ -539,6 +547,66 @@
     box-shadow: inset 0 0 0 1px var(--match-cur-ring);
   }
 
+  /* ---------- 代码提示浮层（贴在光标下方） ---------- */
+  .complete-pop {
+    position: absolute;
+    z-index: 9;
+    width: 322px;
+    max-width: calc(100% - 12px);
+    max-height: min(250px, 46vh);
+    overflow-y: auto;
+    padding: 4px;
+    border: 1px solid var(--line-strong);
+    border-radius: 9px;
+    background: var(--pop-bg);
+    box-shadow: var(--pop-shadow);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.5;
+    overscroll-behavior: contain;
+  }
+  .complete-pop[hidden] { display: none; }
+  .complete-pop::-webkit-scrollbar { width: 9px; }
+  .complete-pop::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border: 2px solid var(--pop-bg);
+    border-radius: 8px;
+  }
+
+  .c-item {
+    display: flex; align-items: center; gap: 7px;
+    padding: 3px 6px;
+    border-radius: 6px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .c-item.on { background: var(--pop-sel); }
+  .c-item .ico {
+    flex: 0 0 auto;
+    width: 15px; height: 15px;
+    display: grid; place-items: center;
+    border-radius: 4px;
+    background: var(--chip-bg);
+    color: var(--muted);
+    font-size: 9px; font-weight: 700; line-height: 1;
+  }
+  .c-item[data-kind="k"] .ico { color: var(--tok-k); }
+  .c-item[data-kind="t"] .ico { color: var(--tok-t); }
+  .c-item[data-kind="f"] .ico { color: var(--tok-f); }
+  .c-item[data-kind="b"] .ico { color: var(--tok-p); }
+  .c-item[data-kind="v"] .ico { color: var(--accent); }
+  .c-item .lab { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+  .c-item .lab b { font-weight: 700; color: var(--accent); }
+  .c-item .doc {
+    flex: 1 1 auto; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis;
+    text-align: right;
+    color: var(--muted-2);
+    font-family: var(--sans);
+    font-size: 11px;
+  }
+
   /* ---------- 查找条（停靠在编辑区上方，不遮代码） ---------- */
   .find-bar {
     flex: 0 0 auto;
@@ -873,6 +941,17 @@
   .field input[type="range"] { height: 22px; padding: 0; border: 0; background: transparent; accent-color: var(--run); }
   .field input[type="range"]:focus { box-shadow: none; }
   .field input.mono { font-family: var(--mono); font-size: 12px; }
+  /* 设置里的勾选项：别继承 .field input 的 34px 高度和边框 */
+  .field .check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .field .check-row input[type="checkbox"] {
+    flex: 0 0 auto;
+    width: 15px; height: 15px;
+    margin: 0; padding: 0;
+    accent-color: var(--accent);
+    box-shadow: none;
+  }
+  .field .check-row input:focus { box-shadow: 0 0 0 3px var(--focus-ring); }
+  .field .check-row span { font-size: 12.5px; font-weight: 550; color: var(--ink-soft); }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .quick { display: flex; gap: 6px; flex-wrap: wrap; }
   .quick button {
@@ -1047,7 +1126,7 @@
   <div class="panes" id="panes">
     <section class="pane pane-editor">
       <div class="pane-head">
-        <span class="tag" title="Tab 缩进 · Shift+Tab 反缩进 · ⌘/ 注释 · ⇧⌥↑↓ 移动行 · ⌘D 复制行 · ⌘F 查找 · ⇧⌥F 格式化 · ⌘⇧/ 全部快捷键">源码</span>
+        <span class="tag" title="Tab 缩进 · Shift+Tab 反缩进 · ⌃Space 代码提示 · ⌘/ 注释 · ⇧⌥↑↓ 移动行 · ⌘D 复制行 · ⌘F 查找 · ⇧⌥F 格式化 · ⌘⇧/ 全部快捷键">源码</span>
         <span class="file-name" id="fileName">main.cpp</span>
         <span class="meta" id="codeMeta">0 行</span>
       </div>
@@ -1177,6 +1256,17 @@
         <label for="fFont">编辑器字号</label>
         <input id="fFont" type="range" min="11" max="18" step="0.5" />
         <div class="desc" id="fFontVal">13.5 px</div>
+      </div>
+
+      <div class="field">
+        <label class="check-row" for="fComplete">
+          <input id="fComplete" type="checkbox" />
+          <span>代码提示：输入时自动列出变量、关键字与内置函数</span>
+        </label>
+        <div class="desc">
+          手动触发 <code>⌃Space</code> 或 <code>⌥/</code>；<code>↑</code>
+          <code>↓</code> 选择，<code>Tab</code> 采纳，<code>↵</code> 在手动选择后采纳，<code>Esc</code> 关闭。
+        </div>
       </div>
     </div>
     <div class="sheet-foot">
@@ -1580,6 +1670,8 @@
     compileMs: 10000,
     compileMemMB: 1024,
     fontSize: 13.5,
+    // 输入时自动弹出变量 / 关键字 / 内置函数的提示列表（⌃Space 可手动触发）
+    complete: true,
     lang: "cpp",
     editorW: 52,
     theme: "auto"
@@ -1841,6 +1933,686 @@
     e.preventDefault();
     applyEdit(start, end, ch + close, start + 1, start + 1);
     return true;
+  }
+
+  /* =========================================================
+   * 代码提示（自动补全）
+   *
+   * 编辑器是 textarea + 高亮层拼出来的，没有现成的补全 API，所以这里
+   * 自己做一个贴在光标下方的浮层：
+   *   词表 = 本文档里出现过的变量 / 函数（最贴近「我刚写过的名字」）
+   *        + 语言关键字 + 内置类型 + 常用标准库函数
+   *   触发 = 连续输入两个标识符字符时自动弹出；⌃Space / ⌥/ 手动弹出（空前缀列全部）
+   *   选择 = ↑↓ 移动，Tab 采纳，↵ 采纳（只在手动移动过之后），Esc 关闭
+   *
+   * 采纳走 applyEdit → execCommand，和手打一样能进撤销栈。
+   * ======================================================= */
+
+  /* 每条内置条目写成 "名字|说明"，名字带 () 表示采纳时一并补出括号。 */
+  var BUILTIN = {
+    cpp: [
+      "std::cin|标准输入流",
+      "std::cout|标准输出流",
+      "std::cerr|标准错误流",
+      "std::endl|换行并刷新缓冲区",
+      "std::ios::sync_with_stdio()|关掉 C 与 C++ 流的同步",
+      "std::cin.tie()|解除 cin 与 cout 的绑定",
+      "std::vector|动态数组",
+      "std::string|字符串",
+      "std::sort()|区间排序",
+      "std::pair|二元组",
+      "std::map|有序映射",
+      "std::unordered_map|哈希映射",
+      "std::set|有序集合",
+      "std::queue|队列",
+      "std::priority_queue|优先队列",
+      "std::stack|栈",
+      "std::max()|较大值",
+      "std::min()|较小值",
+      "std::swap()|交换",
+      "std::abs()|绝对值",
+      "std::reverse()|反转区间",
+      "std::unique()|去重（需先排序）",
+      "std::lower_bound()|第一个不小于 x 的位置",
+      "std::upper_bound()|第一个大于 x 的位置",
+      "std::accumulate()|区间求和",
+      "std::to_string()|数值转字符串",
+      "std::stoi()|字符串转整数",
+      "printf()|格式化输出",
+      "scanf()|格式化输入",
+      "memset()|按字节填充内存",
+      "memcpy()|内存拷贝",
+      "strlen()|字符串长度",
+      "sqrt()|平方根",
+      "pow()|幂",
+      "floor()|向下取整",
+      "ceil()|向上取整",
+      "INT_MAX|int 最大值",
+      "INT_MIN|int 最小值",
+      "LLONG_MAX|long long 最大值"
+    ],
+    c: [
+      "printf()|格式化输出",
+      "scanf()|格式化输入",
+      "puts()|输出字符串并换行",
+      "gets()|读一行（不安全，慎用）",
+      "getchar()|读一个字符",
+      "putchar()|输出一个字符",
+      "malloc()|申请内存",
+      "calloc()|申请并清零内存",
+      "realloc()|调整内存大小",
+      "free()|释放内存",
+      "memset()|按字节填充内存",
+      "memcpy()|内存拷贝",
+      "strlen()|字符串长度",
+      "strcmp()|字符串比较",
+      "strcpy()|字符串拷贝",
+      "strcat()|字符串拼接",
+      "sprintf()|格式化到字符串",
+      "sscanf()|从字符串解析",
+      "fgets()|读一行",
+      "fprintf()|格式化输出到文件",
+      "qsort()|快速排序",
+      "atoi()|字符串转整数",
+      "atof()|字符串转浮点",
+      "sqrt()|平方根",
+      "pow()|幂",
+      "fabs()|浮点绝对值",
+      "abs()|整数绝对值",
+      "floor()|向下取整",
+      "ceil()|向上取整",
+      "EOF|文件结束标记"
+    ],
+    go: [
+      "fmt.Println()|输出并换行",
+      "fmt.Print()|输出",
+      "fmt.Printf()|格式化输出",
+      "fmt.Scan()|读入",
+      "fmt.Scanf()|格式化读入",
+      "fmt.Fscan()|从 Reader 读入一个值",
+      "fmt.Fprintln()|向 Writer 输出一行",
+      "os.Stdin|标准输入",
+      "os.Stdout|标准输出",
+      "os.Exit()|退出程序",
+      "bufio.NewReader()|带缓冲的 Reader",
+      "bufio.NewScanner()|按行扫描",
+      "strings.Split()|按分隔符切分",
+      "strings.TrimSpace()|去掉首尾空白",
+      "strings.Join()|拼接字符串切片",
+      "strings.Fields()|按空白切分",
+      "strconv.Atoi()|字符串转整数",
+      "strconv.Itoa()|整数转字符串",
+      "strconv.ParseInt()|按进制解析整数",
+      "sort.Ints()|整数切片排序",
+      "sort.Slice()|自定义排序",
+      "sort.Search()|二分查找",
+      "math.Max()|较大值",
+      "math.Min()|较小值",
+      "math.Abs()|绝对值",
+      "math.Sqrt()|平方根",
+      "make()|创建切片 / map / channel",
+      "append()|追加元素",
+      "copy()|拷贝切片",
+      "len()|长度",
+      "cap()|容量",
+      "delete()|删除 map 键",
+      "new()|分配零值指针",
+      "panic()|抛出 panic",
+      "recover()|捕获 panic"
+    ],
+    java: [
+      "System.out.println()|输出并换行",
+      "System.out.print()|输出",
+      "System.out.printf()|格式化输出",
+      "System.in|标准输入",
+      "System.exit()|退出程序",
+      "System.arraycopy()|数组拷贝",
+      "Math.max()|较大值",
+      "Math.min()|较小值",
+      "Math.abs()|绝对值",
+      "Math.sqrt()|平方根",
+      "Math.pow()|幂",
+      "Math.floor()|向下取整",
+      "Math.ceil()|向上取整",
+      "Integer.parseInt()|字符串转 int",
+      "Long.parseLong()|字符串转 long",
+      "Double.parseDouble()|字符串转 double",
+      "String.valueOf()|转字符串",
+      "String.join()|拼接",
+      "Arrays.sort()|数组排序",
+      "Arrays.fill()|填充数组",
+      "Arrays.toString()|数组转字符串",
+      "Collections.sort()|集合排序",
+      "Collections.reverse()|反转",
+      "ArrayList|动态数组",
+      "LinkedList|链表",
+      "HashMap|哈希映射",
+      "HashSet|哈希集合",
+      "StringBuilder|可变字符串",
+      "BufferedReader|缓冲字符输入",
+      "InputStreamReader|字节流转字符流",
+      "StringTokenizer|按分隔符切分"
+    ],
+    rust: [
+      "println!()|输出并换行",
+      "print!()|输出",
+      "eprintln!()|输出到标准错误",
+      "format!()|格式化字符串",
+      "vec!()|创建 Vec",
+      "std::io::stdin()|标准输入",
+      "std::io::stdout()|标准输出",
+      "read_line()|读一行到字符串",
+      "read_to_string()|读到末尾",
+      "split_whitespace()|按空白切分",
+      "parse()|解析为指定类型",
+      "unwrap()|取值，失败则 panic",
+      "expect()|取值，失败带信息 panic",
+      "iter()|借用迭代器",
+      "into_iter()|所有权迭代器",
+      "collect()|收集成集合",
+      "map()|映射",
+      "filter()|过滤",
+      "fold()|归约",
+      "sum()|求和",
+      "len()|长度",
+      "push()|追加元素",
+      "pop()|弹出末尾元素",
+      "sort()|排序",
+      "sort_by()|自定义排序",
+      "contains()|是否包含",
+      "chars()|逐字符迭代",
+      "trim()|去掉首尾空白",
+      "to_string()|转 String",
+      "as_str()|转 &str",
+      "max()|最大值",
+      "min()|最小值"
+    ],
+    python: [
+      "print()|输出",
+      "input()|读一行输入",
+      "len()|长度",
+      "range()|整数序列",
+      "enumerate()|带下标的迭代",
+      "zip()|并行迭代",
+      "map()|映射",
+      "filter()|过滤",
+      "sorted()|排序",
+      "sum()|求和",
+      "min()|最小值",
+      "max()|最大值",
+      "abs()|绝对值",
+      "round()|四舍五入",
+      "any()|是否有真值",
+      "all()|是否全为真",
+      "isinstance()|类型判断",
+      "int()|转整数",
+      "float()|转浮点",
+      "str()|转字符串",
+      "list()|转列表",
+      "dict()|字典",
+      "set()|集合",
+      "tuple()|元组",
+      "open()|打开文件",
+      "sys.stdin|标准输入",
+      "sys.stdout|标准输出",
+      "sys.setrecursionlimit()|调整递归深度",
+      "collections.Counter|计数器",
+      "collections.defaultdict|带默认值的字典",
+      "heapq.heappush()|最小堆入堆",
+      "heapq.heappop()|最小堆出堆",
+      "bisect.bisect_left()|二分查找左界",
+      "math.inf|无穷大"
+    ],
+    javascript: [
+      "console.log()|输出",
+      "console.error()|输出到标准错误",
+      "process.stdin|标准输入",
+      "process.stdout|标准输出",
+      "require()|引入模块",
+      "readFileSync()|同步读文件",
+      "parseInt()|字符串转整数",
+      "parseFloat()|字符串转浮点",
+      "Number()|转数字",
+      "String()|转字符串",
+      "JSON.parse()|解析 JSON",
+      "JSON.stringify()|序列化 JSON",
+      "Array.from()|可迭代对象转数组",
+      "Math.max()|较大值",
+      "Math.min()|较小值",
+      "Math.abs()|绝对值",
+      "Math.floor()|向下取整",
+      "Math.ceil()|向上取整",
+      "Math.round()|四舍五入",
+      "Math.sqrt()|平方根",
+      "push()|追加元素",
+      "pop()|弹出末尾元素",
+      "shift()|弹出首元素",
+      "slice()|截取",
+      "splice()|删除并插入",
+      "sort()|排序",
+      "map()|映射",
+      "filter()|过滤",
+      "reduce()|归约",
+      "forEach()|遍历",
+      "join()|拼接成字符串",
+      "split()|按分隔符切分",
+      "trim()|去掉首尾空白"
+    ]
+  };
+
+  /* 各语言里「声明」的写法：扫出变量名与函数名，比通篇统计词频准得多。 */
+  var DECL_RX = {
+    cpp: [
+      { k: "var", rx: /\b(?:auto|bool|char|double|float|int|long|short|unsigned|signed|size_t|void)\b(?:[ \t]+(?:long|int|short|double|char))?[ \t]*[*&]*[ \t]*([A-Za-z_]\w*)/g },
+      { k: "var", rx: /\b(?:string|vector|map|set|pair|queue|deque|stack|priority_queue|unordered_map|unordered_set)\s*<[^>\n]*>\s+([A-Za-z_]\w*)/g }
+    ],
+    c: [
+      { k: "var", rx: /\b(?:auto|bool|char|double|float|int|long|short|unsigned|signed|size_t|void|FILE)\b(?:[ \t]+(?:long|int|short|double|char))?[ \t]*[*&]*[ \t]*([A-Za-z_]\w*)/g }
+    ],
+    go: [
+      { k: "var", rx: /\bvar\s+([A-Za-z_]\w*)/g },
+      { k: "var", rx: /(?:^|[\s,(])([A-Za-z_]\w*)\s*:=/gm },
+      { k: "fn", rx: /\bfunc\s+([A-Za-z_]\w*)/g }
+    ],
+    java: [
+      { k: "var", rx: /\b(?:int|long|double|float|boolean|char|byte|short|var)\s+([a-z_]\w*)/g },
+      { k: "var", rx: /\b(?:String|Integer|Long|Double|Boolean|Character|List|Map|Set|Queue|Deque|ArrayList|LinkedList|HashMap|HashSet|TreeMap|StringBuilder|BufferedReader|StringTokenizer)\s*(?:<[^>\n]*>)?\s+([a-z_]\w*)/g }
+    ],
+    rust: [
+      { k: "var", rx: /\blet\s+(?:mut\s+)?([A-Za-z_]\w*)/g },
+      { k: "fn", rx: /\bfn\s+([A-Za-z_]\w*)/g }
+    ],
+    python: [
+      { k: "var", rx: /^[ \t]*([A-Za-z_]\w*)\s*=[^=]/gm },
+      { k: "var", rx: /\bfor\s+([A-Za-z_]\w*)\s+in\b/g },
+      { k: "fn", rx: /\bdef\s+([A-Za-z_]\w*)/g }
+    ],
+    javascript: [
+      { k: "var", rx: /\b(?:let|const|var)\s+([A-Za-z_$][\w$]*)/g },
+      { k: "fn", rx: /\bfunction\s+([A-Za-z_$][\w$]*)/g },
+      { k: "fn", rx: /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/g }
+    ]
+  };
+
+  /* 条目类型：标签字符 / 排序权重（越小越靠前）/ 悬浮说明 */
+  var KIND_TAG = { var: "V", fn: "F", id: "I", api: "B", kw: "K", type: "T" };
+  var KIND_W = { var: 0, fn: 0.5, id: 1, api: 1.5, kw: 2, type: 2.5 };
+
+  var comp = { open: false, items: [], idx: 0, ctx: null, moved: false };
+
+  var pop = document.createElement("div");
+  pop.className = "complete-pop";
+  pop.hidden = true;
+  pop.setAttribute("role", "listbox");
+  pop.setAttribute("aria-label", "代码提示");
+  document.querySelector(".code-area").appendChild(pop);
+
+  var API_CACHE = {};
+
+  function parseApiEntry(raw) {
+    var bar = raw.indexOf("|");
+    var name = bar < 0 ? raw : raw.slice(0, bar);
+    var doc = bar < 0 ? "" : raw.slice(bar + 1);
+    var call = /\(\)$/.test(name);
+    if (call) name = name.slice(0, -2);
+    return { name: name, call: call, doc: doc };
+  }
+
+  function apiList(syn) {
+    if (!API_CACHE[syn]) API_CACHE[syn] = (BUILTIN[syn] || BUILTIN.c).map(parseApiEntry);
+    return API_CACHE[syn];
+  }
+
+  /** 扫本文档：先按各语言的声明写法找变量 / 函数，再统计其余标识符的词频。 */
+  function docVocabulary(syn) {
+    var text = codeEl.value;
+    if (!text || text.length > 120000) return [];
+
+    var stop = Object.create(null);
+    (KW[syn] || "").split(" ").forEach(function (w) { if (w) stop[w] = 1; });
+    (TYPES[syn] || "").split(" ").forEach(function (w) { if (w) stop[w] = 1; });
+
+    var declared = Object.create(null);
+    (DECL_RX[syn] || []).forEach(function (d) {
+      d.rx.lastIndex = 0;
+      var m;
+      while ((m = d.rx.exec(text)) !== null) {
+        var name = m[1];
+        if (!name || stop[name] || name.length > 40) continue;
+        if (!declared[name] || d.k === "fn") declared[name] = d.k;
+      }
+    });
+
+    var counts = Object.create(null);
+    var rx = /[A-Za-z_$][A-Za-z0-9_$]*/g, m;
+    while ((m = rx.exec(text)) !== null) {
+      var w = m[0];
+      if (w.length < 2 || stop[w]) continue;
+      counts[w] = (counts[w] || 0) + 1;
+    }
+
+    var out = [];
+    Object.keys(declared).forEach(function (n) {
+      out.push({
+        name: n,
+        kind: declared[n],
+        doc: declared[n] === "fn" ? "函数 · 本文件" : "变量 · 本文件"
+      });
+    });
+
+    var rest = Object.keys(counts).filter(function (n) { return !declared[n]; });
+    rest.sort(function (a, b) { return (counts[b] - counts[a]) || (a.length - b.length); });
+    rest.slice(0, 80).forEach(function (n) {
+      out.push({ name: n, kind: "id", doc: "出现 " + counts[n] + " 次" });
+    });
+    return out;
+  }
+
+  function matchScore(name, prefix, lp) {
+    if (!prefix) return 0;
+    if (name.indexOf(prefix) === 0) return 0;
+    var n = name.toLowerCase();
+    if (n.indexOf(lp) === 0) return 1;
+    if (n.indexOf(lp) >= 0) return 2;
+    return -1;
+  }
+
+  function buildCompletionItems(prefix) {
+    var syn = LANGS[state.lang].syntax;
+    var lp = prefix.toLowerCase();
+    var out = [], seen = Object.create(null);
+
+    function push(name, kind, doc, call) {
+      // 已经打完的词不用再提示一遍：采纳它等于什么都没做
+      if (!name || name === prefix || seen[name]) return;
+      var score = matchScore(name, prefix, lp);
+      if (score < 0) return;
+      seen[name] = 1;
+      out.push({ name: name, kind: kind, doc: doc || "", call: !!call, score: score });
+    }
+
+    docVocabulary(syn).forEach(function (v) {
+      push(v.name, v.kind, v.doc, v.kind === "fn");
+    });
+    (KW[syn] || "").split(" ").forEach(function (w) {
+      if (w) push(w, "kw", "关键字");
+    });
+    (TYPES[syn] || "").split(" ").forEach(function (w) {
+      if (w) push(w, "type", "类型");
+    });
+    apiList(syn).forEach(function (a) {
+      push(a.name, "api", a.doc, a.call);
+    });
+
+    out.sort(function (a, b) {
+      var wa = a.score * 10 + KIND_W[a.kind];
+      var wb = b.score * 10 + KIND_W[b.kind];
+      if (wa !== wb) return wa - wb;
+      if (a.name.length !== b.name.length) return a.name.length - b.name.length;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
+    return out.slice(0, 80);
+  }
+
+  /** 光标是否落在字符串 / 注释里——那种位置不该弹补全。 */
+  function inLiteral(text, caret, syntax) {
+    var ls = text.lastIndexOf("\n", caret - 1) + 1;
+    var line = text.slice(ls, caret);
+    var quote = "", esc = false;
+    for (var i = 0; i < line.length; i++) {
+      var ch = line.charAt(i);
+      if (quote) {
+        if (esc) { esc = false; continue; }
+        if (ch === "\\") { esc = true; continue; }
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") { quote = ch; continue; }
+      if (syntax === "python" && ch === "#") return true;
+      if (syntax !== "python" && ch === "/" && line.charAt(i + 1) === "/") return true;
+    }
+    var open = text.lastIndexOf("/*", caret);
+    var close = text.lastIndexOf("*/", caret);
+    if (open !== -1 && open > close) return true;
+    return !!quote;
+  }
+
+  /** 当前光标处的补全上下文：要替换的 [from,to) 与已输入的前缀。 */
+  function completeContext() {
+    var text = codeEl.value;
+    var caret = codeEl.selectionStart;
+    if (caret !== codeEl.selectionEnd) return null;
+    if (inLiteral(text, caret, LANGS[state.lang].syntax)) return null;
+
+    var from = caret;
+    while (from > 0 && isWordChar(text.charAt(from - 1))) from--;
+    var to = caret;
+    while (to < text.length && isWordChar(text.charAt(to))) to++;
+
+    var prefix = text.slice(from, caret);
+    if (/^\d/.test(prefix)) return null;
+    return { from: from, to: to, prefix: prefix };
+  }
+
+  function renderCompletion() {
+    var ctx = comp.ctx, html = "";
+    for (var i = 0; i < comp.items.length; i++) {
+      var it = comp.items[i];
+      var label = escapeHtml(it.name);
+      if (ctx.prefix) {
+        var at = it.name.toLowerCase().indexOf(ctx.prefix.toLowerCase());
+        if (at >= 0) {
+          label = escapeHtml(it.name.slice(0, at)) +
+            "<b>" + escapeHtml(it.name.slice(at, at + ctx.prefix.length)) + "</b>" +
+            escapeHtml(it.name.slice(at + ctx.prefix.length));
+        }
+      }
+      html += '<div class="c-item' + (i === comp.idx ? " on" : "") + '" data-i="' + i +
+        '" data-kind="' + it.kind + '" title="' + escapeHtml(it.doc) + '">' +
+        '<span class="ico" aria-hidden="true">' + KIND_TAG[it.kind] + "</span>" +
+        '<span class="lab">' + label + "</span>" +
+        (it.doc ? '<span class="doc">' + escapeHtml(it.doc) + "</span>" : "") +
+        "</div>";
+    }
+    pop.innerHTML = html;
+    placeCompletion();
+    scrollPopToSelection();
+  }
+
+  function placeCompletion() {
+    var text = codeEl.value;
+    var caret = codeEl.selectionStart;
+    var lh = lineHeightPx();
+    var line = text.slice(0, caret).split("\n").length - 1;
+    var cs = getComputedStyle(codeEl);
+    var padL = parseFloat(cs.paddingLeft) || 0;
+    var padT = parseFloat(cs.paddingTop) || 0;
+
+    // 贴着光标而不是词首：长单词打到一半时，列表不该跑到左边去
+    var x = padL + caretXAt(text, caret) - codeEl.scrollLeft;
+    var y = padT + line * lh - codeEl.scrollTop;
+    var w = pop.offsetWidth, h = pop.offsetHeight;
+    var areaW = codeEl.clientWidth, areaH = codeEl.clientHeight;
+
+    var left = Math.max(4, Math.min(x, areaW - w - 6));
+    var top = y + lh + 2;
+    if (top + h > areaH - 4) top = Math.max(4, y - h - 2);
+
+    pop.style.left = Math.round(left) + "px";
+    pop.style.top = Math.round(top) + "px";
+  }
+
+  function scrollPopToSelection() {
+    var cur = pop.children[comp.idx];
+    if (!cur || !cur.scrollIntoView) return;
+    cur.scrollIntoView({ block: "nearest" });
+  }
+
+  function openCompletion(manual) {
+    if (!settings.complete) return;
+    var ctx = completeContext();
+    if (!ctx) { closeCompletion(); return; }
+    // 只敲一个字母时先不弹，否则每一下都把列表顶出来干扰视线；要单个字母
+    // 的提示就按 ⌃Space。后面还会用「Tab 采纳」顶掉缩进，这里留点余地。
+    if (!manual && ctx.prefix.length < 2) { closeCompletion(); return; }
+
+    var items = buildCompletionItems(ctx.prefix);
+    if (!items.length) { closeCompletion(); return; }
+
+    comp.open = true;
+    comp.ctx = ctx;
+    comp.items = items;
+    comp.idx = 0;
+    comp.moved = false;
+    pop.hidden = false;
+    renderCompletion();
+  }
+
+  function closeCompletion() {
+    if (!comp.open) return;
+    comp.open = false;
+    comp.items = [];
+    comp.ctx = null;
+    comp.moved = false;
+    pop.hidden = true;
+    pop.innerHTML = "";
+  }
+
+  function moveCompletion(delta) {
+    var n = comp.items.length;
+    if (!n) return;
+    comp.idx = ((comp.idx + delta) % n + n) % n;
+    var nodes = pop.children;
+    for (var i = 0; i < nodes.length; i++) nodes[i].classList.toggle("on", i === comp.idx);
+    scrollPopToSelection();
+  }
+
+  /** 采纳当前选中项：只替换光标所在的这一个词，前面已经打的限定符保留。 */
+  function acceptCompletion() {
+    if (!comp.open) return;
+    var it = comp.items[comp.idx];
+    var ctx = comp.ctx;
+    if (!it || !ctx) { closeCompletion(); return; }
+
+    var text = codeEl.value;
+    var before = text.slice(0, ctx.from);
+    var qualified = /(::|\.|->)\s*$/.test(before);
+
+    var seg = it.name.split(/::|\./).pop();
+    var tail = qualified ? seg : it.name;
+    var insert = tail, caret = null;
+
+    if (it.call && text.charAt(ctx.to) !== "(") {
+      insert = tail + "()";
+      caret = ctx.from + insert.length - 1;
+    }
+
+    // 补出来的和已经打的一模一样：只收列表，不产生一次无意义的撤销记录
+    if (text.slice(ctx.from, ctx.to) === insert) {
+      closeCompletion();
+      return;
+    }
+
+    closeCompletion();
+    applyEdit(ctx.from, ctx.to, insert, caret == null ? ctx.from + insert.length : caret);
+  }
+
+  /** 按键接管：返回 true 表示这次按键已经被提示列表消费掉。 */
+  function completionKey(e) {
+    if (!comp.open) {
+      var trigger =
+        (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === "Space") ||
+        (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.code === "Slash");
+      if (!trigger) return false;
+      if (!settings.complete) { toast("代码提示已在设置里关闭"); return true; }
+      e.preventDefault();
+      openCompletion(true);
+      return true;
+    }
+
+    // 带修饰键的组合交给原来的快捷键，别在这里吞掉
+    if (e.ctrlKey || e.metaKey || e.altKey) return false;
+
+    var key = e.key;
+    if (key === "ArrowDown" || key === "ArrowUp") {
+      e.preventDefault();
+      comp.moved = true;
+      moveCompletion(key === "ArrowDown" ? 1 : -1);
+      return true;
+    }
+    if (key === "PageDown" || key === "PageUp") {
+      e.preventDefault();
+      comp.moved = true;
+      moveCompletion(key === "PageDown" ? 10 : -10);
+      return true;
+    }
+    if (key === "Tab" && !e.shiftKey) {
+      e.preventDefault();
+      acceptCompletion();
+      return true;
+    }
+    // ↵ 只有在手动上下选择过之后才采纳，否则照旧换行——不然列表一弹
+    // 出来按 ↵ 就变成插入，正常换行会被吃掉。
+    if (key === "Enter") {
+      if (!comp.moved) { closeCompletion(); return false; }
+      e.preventDefault();
+      acceptCompletion();
+      return true;
+    }
+    if (key === "Escape") {
+      e.preventDefault();
+      closeCompletion();
+      return true;
+    }
+    if (key === "ArrowLeft" || key === "ArrowRight" || key === "Home" || key === "End") {
+      closeCompletion();
+      return false;
+    }
+    return false;
+  }
+
+  pop.addEventListener("mousedown", function (e) {
+    var el = e.target && e.target.closest ? e.target.closest(".c-item") : null;
+    if (!el) return;
+    e.preventDefault();   // 别让 textarea 失焦，否则 blur 会先把列表收起来
+    comp.idx = parseInt(el.dataset.i, 10) || 0;
+    acceptCompletion();
+  });
+
+  pop.addEventListener("mousemove", function (e) {
+    var el = e.target && e.target.closest ? e.target.closest(".c-item") : null;
+    if (!el) return;
+    var i = parseInt(el.dataset.i, 10);
+    if (isNaN(i) || i === comp.idx) return;
+    comp.idx = i;
+    var nodes = pop.children;
+    for (var k = 0; k < nodes.length; k++) nodes[k].classList.toggle("on", k === comp.idx);
+  });
+
+  codeEl.addEventListener("input", function () {
+    if (editing) return;
+    if (composing) { closeCompletion(); return; }
+    openCompletion(false);
+  });
+
+  codeEl.addEventListener("blur", function () { closeCompletion(); });
+  codeEl.addEventListener("scroll", function () {
+    if (comp.open) placeCompletion();
+  });
+
+  // 光标被鼠标移走 / 用方向键跳走后，前缀对不上就收起列表
+  document.addEventListener("selectionchange", function () {
+    if (!comp.open) return;
+    if (document.activeElement !== codeEl) { closeCompletion(); return; }
+    var ctx = completeContext();
+    if (!ctx || !comp.ctx || ctx.from !== comp.ctx.from || ctx.prefix !== comp.ctx.prefix) {
+      closeCompletion();
+    }
+  });
+
+  if (window.ResizeObserver) {
+    new ResizeObserver(function () { closeCompletion(); })
+      .observe(document.querySelector(".code-area"));
   }
 
   function smartNewline(e) {
@@ -2843,6 +3615,9 @@
   codeEl.addEventListener("keydown", function (e) {
     if (e.isComposing || e.keyCode === 229) return;   // 输入法组字中，别抢键
 
+    // 提示列表优先：↑↓ / Tab / ↵ / Esc 先给浮层，剩下的键照旧
+    if (completionKey(e)) return;
+
     var mod = e.metaKey || e.ctrlKey;
     var alt = e.altKey, shift = e.shiftKey;
     var key = e.key;
@@ -3226,6 +4001,10 @@
     {
       title: "输入辅助",
       items: [
+        ["ctrl+Space", "代码提示：变量 / 关键字 / 内置函数（⌥/ 同效）"],
+        ["Up / Down", "在提示列表里上下选择"],
+        ["Tab / Enter", "采纳当前提示（↵ 需先手动选择，否则仍是换行）"],
+        ["Escape", "关闭提示列表"],
         ["(", "自动补全右半边（[ { \" ' 同理）"],
         ["Backspace", "空括号一次删两个"],
         ["Enter", "沿用缩进 / 空括号展开三行"],
@@ -3346,6 +4125,7 @@
     state.lang = key;
     settings.lang = key;
     saveSettings();
+    closeCompletion();          // 语言换了，词表也跟着换，别留着上一种语言的列表
     langSelect.value = key;
     fileName.textContent = LANGS[key].file;
     codeEl.value = forceTemplate ? LANGS[key].code : currentSavedCode(key);
@@ -3584,6 +4364,7 @@
     $("fMem").value = settings.memMB;
     $("fFont").value = settings.fontSize;
     $("fFontVal").textContent = settings.fontSize + " px";
+    $("fComplete").checked = settings.complete !== false;
     $("settingsStatus").textContent = "";
     $("settingsStatus").className = "status";
     modal.classList.add("open");
@@ -3631,7 +4412,8 @@
       token: $("fToken").value.trim(),
       timeMs: clampNum($("fTime").value, 100, 15000, 2000),
       memMB: clampNum($("fMem").value, 16, 4096, 256),
-      fontSize: clampNum($("fFont").value, 11, 18, 13.5)
+      fontSize: clampNum($("fFont").value, 11, 18, 13.5),
+      complete: $("fComplete").checked
     };
   }
 
@@ -3688,6 +4470,7 @@
     var serverChanged = form.server !== settings.server;
     Object.assign(settings, form);
     saveSettings();
+    if (!settings.complete) closeCompletion();
     document.documentElement.style.setProperty("--code-size", settings.fontSize + "px");
     closeSettings();
     toast("设置已保存");
