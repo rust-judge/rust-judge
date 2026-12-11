@@ -222,7 +222,26 @@
     background: var(--surface);
     border-bottom: 1px solid var(--line);
     z-index: 20;
+    overflow: hidden;
+    transition: height .2s ease, padding .2s ease, opacity .16s ease,
+                border-bottom-width .2s ease, border-color .2s ease;
   }
+
+  /* 收起顶栏：高度归零，把整条导航让给编辑区（再点一次工具栏按钮展开） */
+  body[data-topbar="hidden"] .topbar {
+    height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    opacity: 0;
+    border-bottom-width: 0;
+    border-bottom-color: transparent;
+    pointer-events: none;
+  }
+
+  /* 收起按钮的图标：展开时提示「收起」，收起时提示「展开」 */
+  .topbar-toggle .tb-icon { display: none; }
+  .topbar-toggle[aria-pressed="false"] .tb-icon[data-for="shown"],
+  .topbar-toggle[aria-pressed="true"] .tb-icon[data-for="hidden"] { display: block; }
 
   .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 
@@ -1211,6 +1230,15 @@
 
     <div class="spacer"></div>
 
+    <button class="btn topbar-toggle" id="topbarBtn" aria-pressed="false" title="收起顶部导航栏（再点一次展开）" aria-label="收起顶部导航栏">
+      <svg class="tb-icon" data-for="shown" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="16" rx="2.4"/><path d="M3 9h18"/><path d="m9 15 3-3 3 3"/>
+      </svg>
+      <svg class="tb-icon" data-for="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="16" rx="2.4"/><path d="M3 9h18"/><path d="m9 13 3 3 3-3"/>
+      </svg>
+      <span class="btn-label" id="topbarLabel">隐藏顶栏</span>
+    </button>
     <button class="btn" id="formatBtn" title="格式化代码（⇧⌥F）· 有选区只排选中的行" aria-label="格式化代码">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 6h16"/><path d="M4 10.5h9"/><path d="M4 15h16"/><path d="M4 19.5h9"/>
@@ -1793,6 +1821,8 @@
     complete: true,
     lang: "cpp",
     editorW: 52,
+    // 顶部导航栏是否收起（收起后工具栏的按钮仍然可见，可再点一次展开）
+    topbarHidden: false,
     theme: "auto"
   };
 
@@ -1865,6 +1895,7 @@
   var langSelect = $("langSelect");
   var fileName = $("fileName");
   var codeMeta = $("codeMeta");
+  var topbarBtn = $("topbarBtn");
 
   /* =========================================================
    * 编辑器：行号 / 高亮 / 滚动同步 / 缩进 / 快捷键
@@ -4259,7 +4290,28 @@
 
   $("resetBtn").addEventListener("click", function () {
     applyLang(state.lang, true);
-    toast("已恢复 " + LANGS[state.lang].label + " 示例代码");
+    // 示例代码和它的配套输入是一套的，只还原代码会让程序读到上一轮的脏数据
+    stdinEl.value = SAMPLE_STDIN;
+    persistStdin();
+    toast("已恢复 " + LANGS[state.lang].label + " 示例代码与输入");
+  });
+
+  /* 收起 / 展开顶部导航栏：按钮在工具栏里，所以收起后照样能点回来 */
+  function setTopbarHidden(hidden, save) {
+    document.body.dataset.topbar = hidden ? "hidden" : "shown";
+    topbarBtn.setAttribute("aria-pressed", hidden ? "true" : "false");
+    var label = hidden ? "显示顶栏" : "隐藏顶栏";
+    topbarBtn.title = hidden ? "展开顶部导航栏" : "收起顶部导航栏（再点一次展开）";
+    topbarBtn.setAttribute("aria-label", label);
+    $("topbarLabel").textContent = label;
+    if (save !== false) {
+      settings.topbarHidden = hidden;
+      saveSettings();
+    }
+  }
+
+  topbarBtn.addEventListener("click", function () {
+    setTopbarHidden(document.body.dataset.topbar !== "hidden");
   });
 
   $("formatBtn").addEventListener("click", function () { formatCode("format"); });
@@ -5222,6 +5274,9 @@
     document.documentElement.style.setProperty("--code-size", settings.fontSize + "px");
     document.documentElement.style.setProperty("--editor-w", (settings.editorW || 52) + "%");
     $("kbdHint").textContent = /Mac|iPhone|iPad/.test(navigator.platform || "") ? "⌘" : "Ctrl";
+
+    // 上次收起了顶栏，就直接以收起状态开场（此刻还没绘制，不会有动画）
+    setTopbarHidden(settings.topbarHidden === true, false);
 
     applyLang(state.lang, false);
 
