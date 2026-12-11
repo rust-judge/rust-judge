@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
 <meta name="color-scheme" content="light dark" />
 <title>NSK Runner · 在线编译运行</title>
 <meta name="description" content="基于 rust-judge / nsk-server 的在线代码运行器：编译、运行、查看输出与耗时、内存消耗。" />
@@ -842,6 +842,8 @@
   .placeholder .ph-icon svg { width: 19px; height: 19px; }
   .placeholder b { color: var(--ink-soft); font-weight: 600; font-size: 13px; }
   .placeholder .ph-hint { font-size: 11.5px; color: var(--muted-2); }
+  /* 手机版说法默认藏起来，窄屏媒体查询里再互换 */
+  .placeholder .ph-hint-mob { display: none; }
   .placeholder .ph-hint kbd {
     font-family: var(--mono); font-size: 10.5px;
     padding: 1px 4px; border: 1px solid var(--line);
@@ -982,33 +984,142 @@
   }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-  /* ---------- 窄屏 ---------- */
+  /* ---------- 移动端面板切换条：窄屏才出现 ---------- */
+  .mtabs { display: none; }
+
+  /* ---------- 窄屏：整页不滚动，一次只看一个面板 ---------- */
   @media (max-width: 900px) {
-    body { overflow: auto; }
-    .workspace { padding: 10px; }
-    .panes { flex-direction: column; gap: 10px; }
-    .pane-editor { width: auto; height: 46vh; }
-    .divider { display: none; }
-    .card-input { flex-basis: 130px; }
-    .card-output { min-height: 240px; }
-    .topbar { padding: 0 12px; }
+    body {
+      /* dvh 跟着移动端可视区走：地址栏收起、软键盘弹出都不会把布局顶出屏幕 */
+      height: 100vh;
+      height: 100dvh;
+      overflow: hidden;
+      overscroll-behavior: none;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    /* 去掉 300ms 点击延迟，也让连点不会触发缩放 */
+    button, .tab, .mtab, .link-btn { touch-action: manipulation; }
+
+    .topbar { height: 52px; padding: 0 10px; gap: 8px; }
     .brand-sub { display: none; }
+    .icon-btn { width: 36px; height: 36px; border-radius: 9px; }
+    .conn { height: 34px; padding: 0 10px; max-width: none; }
     .conn .conn-label { max-width: 120px; }
-    .toolbar-note { display: none; }
-    .btn-run .kbd { display: none; }
+
+    /* 连接提示：窄屏里文案会占好几行，按钮换到第二行，别和文字抢同一列 */
+    .banner { flex-wrap: wrap; align-items: flex-start; gap: 8px; }
+    .banner > svg { margin-top: 2px; }
+    .banner-text { flex: 1 1 100%; overflow-wrap: anywhere; }
+    .banner .btn { order: 3; }
+    .banner .x { order: 4; margin-left: auto; }
+
+    /* 占位提示按设备换说法：手机上按不到 ⌘ + ↵ */
+    .placeholder .ph-hint-desk { display: none; }
+    .placeholder .ph-hint-mob { display: block; }
+
+    .workspace {
+      flex: 1 1 auto;
+      min-height: 0;
+      gap: 8px;
+      padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+    }
+
+    /* 工具栏压成一行：语言选择吃掉剩余宽度，两个次要按钮只留图标 */
+    .toolbar { gap: 6px; min-height: 38px; }
+    .toolbar-note, .spacer, .btn-label, .btn-run .kbd { display: none; }
+    .lang-wrap { flex: 1 1 auto; min-width: 0; height: 36px; }
+    .lang-wrap select {
+      flex: 1 1 auto;
+      min-width: 0;
+      width: auto;
+      height: 34px;
+      font-size: 13.5px;
+      text-overflow: ellipsis;
+    }
+    .btn { height: 36px; padding: 0 10px; }
+    .btn-run { flex: 0 0 auto; min-width: 92px; padding: 0 14px; }
+
+    /* 切换条 */
+    .mtabs {
+      flex: 0 0 auto;
+      display: flex;
+      gap: 3px;
+      padding: 3px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--chip-bg);
+    }
+    .mtab {
+      flex: 1 1 0;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 34px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      transition: background .15s, color .15s;
+    }
+    .mtab[aria-selected="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(16, 24, 40, .08);
+    }
+    .mtab[aria-selected="true"]:hover { background: var(--surface); }
+    .mtab:hover { color: var(--ink); }
+    .mtab .mlive {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: var(--run);
+      flex: 0 0 auto;
+    }
+    .mtab .mlive[hidden] { display: none; }
+
+    /* 面板：按 body[data-panel] 只显示其中一块，并撑满剩余高度 */
+    .panes { flex: 1 1 auto; min-height: 0; flex-direction: column; gap: 0; }
+    .divider { display: none; }
+    .pane-editor { display: none; width: auto; height: auto; flex: 1 1 auto; }
+    .pane-side { display: none; flex: 1 1 auto; flex-direction: column; gap: 8px; }
+    body[data-panel="code"] .pane-editor,
+    body[data-panel="input"] .pane-side,
+    body[data-panel="out"] .pane-side { display: flex; }
+    body[data-panel="input"] .card-output,
+    body[data-panel="out"] .card-input { display: none; }
+    .card-input { flex: 1 1 auto; }
+    .card-output { flex: 1 1 auto; min-height: 0; }
+
+    /* 手指点得着的高度 */
+    .pane-head, .block-head { height: 40px; }
+    .tab { height: 38px; padding: 0 12px; }
+    .link-btn { height: 30px; padding: 0 10px; font-size: 12px; }
+
+    /* 输入类控件统一 16px：iOS / 微信 WebView 聚焦时不会再把整页放大 */
+    .stdin, .field input, .find-bar input, .goto-bar input { font-size: 16px; }
+    .editor { font-size: max(var(--code-size), 16px); }
+    .gutter { width: 46px; }
+    .gutter-inner { padding: 12px 8px 28px 0; }
+    .hl, .code-input, .match-layer { padding: 12px 12px 28px; }
+    .out-pre { padding: 12px 12px 18px; }
+    .metrics { gap: 6px 12px; padding: 8px 10px; }
+    .metric.limit { margin-left: 0; }
+    .find-bar { margin: 8px; }
+    .find-bar input#findInput { width: 120px; }
+    .find-bar input#replaceInput { width: 96px; }
+    .goto-bar { top: 8px; right: 10px; }
   }
 
   /* ---------- 小屏：顶栏只留状态圆点，避免图标被挤出可视区 ---------- */
   @media (max-width: 560px) {
-    .topbar { padding: 0 10px; gap: 8px; }
-    .topbar-right { gap: 4px; }
-    .brand-name { font-size: 13.5px; }
-    .conn { padding: 0 9px; max-width: none; }
+    .topbar { padding: 0 8px; gap: 6px; }
+    .topbar-right { gap: 2px; }
+    /* 品牌名在极窄屏上先让位，别把右侧图标顶出去 */
+    .brand-name { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* 只剩一个状态圆点时，别让它占着胶囊那么宽的一条 */
+    .conn { width: 34px; padding: 0; justify-content: center; }
     .conn .conn-label { display: none; }
-    .toolbar { gap: 6px; }
-    .btn { padding: 0 10px; }
-    /* select 的固有宽度取最长选项（JavaScript (Node)），小屏会把运行按钮挤出去 */
-    .lang-wrap select { width: 92px; text-overflow: ellipsis; }
+    .btn { padding: 0 9px; }
+    .mtab { font-size: 12px; }
   }
 </style>
 <script>
@@ -1100,21 +1211,28 @@
 
     <div class="spacer"></div>
 
-    <button class="btn" id="formatBtn" title="格式化代码（⇧⌥F）· 有选区只排选中的行">
+    <button class="btn" id="formatBtn" title="格式化代码（⇧⌥F）· 有选区只排选中的行" aria-label="格式化代码">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 6h16"/><path d="M4 10.5h9"/><path d="M4 15h16"/><path d="M4 19.5h9"/>
       </svg>
-      格式化
+      <span class="btn-label">格式化</span>
     </button>
-    <button class="btn" id="resetBtn" title="恢复当前语言的内置示例">
+    <button class="btn" id="resetBtn" title="恢复当前语言的内置示例" aria-label="重置示例">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
-      重置示例
+      <span class="btn-label">重置示例</span>
     </button>
     <button class="btn btn-run" id="runBtn">
       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a1 1 0 0 0 1.54.84l10.3-6.86a1 1 0 0 0 0-1.68L9.54 4.3A1 1 0 0 0 8 5.14Z"/></svg>
       <span id="runLabel">运行</span>
     </button>
   </div>
+
+  <!-- 移动端：三块面板纵向堆叠太长，窄屏改成一次只看一块 -->
+  <nav class="mtabs" id="mtabs" role="tablist" aria-label="切换面板">
+    <button class="mtab" role="tab" data-panel="code" aria-selected="true">代码</button>
+    <button class="mtab" role="tab" data-panel="input" aria-selected="false">输入</button>
+    <button class="mtab" role="tab" data-panel="out" aria-selected="false">输出<span class="mlive" id="mtabDot" hidden></span></button>
+  </nav>
 
   <div class="banner" id="banner" hidden>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
@@ -1199,7 +1317,8 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>
             </span>
             <div><b>准备就绪</b></div>
-            <div class="ph-hint">点击「运行」或按 <kbd>⌘</kbd> + <kbd>↵</kbd>，这里会显示程序输出、耗时与内存</div>
+            <div class="ph-hint ph-hint-desk">点击「运行」或按 <kbd>⌘</kbd> + <kbd>↵</kbd>，这里会显示程序输出、耗时与内存</div>
+            <div class="ph-hint ph-hint-mob">点「运行」，这里会显示程序输出、耗时与内存</div>
           </div>
           <div class="err-card" id="errCard" hidden></div>
           <pre class="out-pre" id="outPre" hidden></pre>
@@ -4555,6 +4674,8 @@
 
     setRunning(true);
     resetResult();
+    // 手机上直接翻到输出面板：运行结果就是这时候想看的东西
+    if (isNarrow()) setPanel("out");
     setStage(
       lang.compile
         ? (reuse ? "正在运行 " + lang.file + "…" : "正在编译 " + lang.file + "…")
@@ -4752,6 +4873,7 @@
 
     renderMetrics(resp, compileResp);
     renderDiagBadge(diags);
+    markOutputDot(true);
 
     var errBadge = $("cntErr");
     if (stderr) {
@@ -4843,6 +4965,7 @@
     $("cntCompile").className = "count bad";
     renderDiagBadge(state.tabs.diag);
     $("cntErr").hidden = true;
+    markOutputDot(true);
 
     setTab("compile");
     switchTab("compile");
@@ -4953,6 +5076,7 @@
     $("mExit").textContent = "—";
     $("mCompileWrap").hidden = true;
     setTab("out");
+    markOutputDot(true);
   }
 
   /* ---------- 格式化 ---------- */
@@ -5036,6 +5160,59 @@
     divider.addEventListener("pointerup", stop);
     divider.addEventListener("pointercancel", stop);
   })();
+
+  /* =========================================================
+   * 移动端面板切换（代码 / 输入 / 输出）
+   *
+   * 窄屏下把三块面板纵向排开会拉出很长的滚动距离，来回翻着看太累。
+   * 这里改成「一次只看一块」，用顶部的切换条换；点运行自动翻到输出，
+   * 结果回来时人已经切走了就在「输出」上点个提示点。
+   * 桌面端不受影响：切块的样式全在 (max-width: 900px) 里。
+   * ======================================================= */
+  var mqNarrow = window.matchMedia ? window.matchMedia("(max-width: 900px)") : null;
+  function isNarrow() { return !!(mqNarrow && mqNarrow.matches); }
+
+  function markOutputDot(on) {
+    var dot = $("mtabDot");
+    if (!dot) return;
+    // 人就在「输出」面板上时不用提示，切走了才点灯
+    dot.hidden = !(on && isNarrow() && document.body.dataset.panel !== "out");
+  }
+
+  function setPanel(name) {
+    var panel = document.body.dataset.panel;
+    if (panel === name) { if (name === "out") markOutputDot(false); return; }
+
+    // display:none 会把 textarea 的 scrollTop 抹成 0，切走前先记下来
+    if (panel === "code") codeScroll = { top: codeEl.scrollTop, left: codeEl.scrollLeft };
+
+    document.body.dataset.panel = name;
+    document.querySelectorAll(".mtab").forEach(function (b) {
+      b.setAttribute("aria-selected", String(b.dataset.panel === name));
+    });
+    if (name === "out") markOutputDot(false);
+
+    // 换面板先把输入法收起来，否则键盘还压着新露出来的那一块
+    var active = document.activeElement;
+    if (isNarrow() && active && active.blur && active !== document.body) active.blur();
+
+    // 刚从 display:none 变回可见时量不到尺寸，等一帧再还原滚动、对齐行号
+    if (name === "code" && isNarrow()) {
+      requestAnimationFrame(function () {
+        if (codeScroll) {
+          codeEl.scrollTop = codeScroll.top;
+          codeEl.scrollLeft = codeScroll.left;
+        }
+        renderEditor();
+      });
+    }
+  }
+  var codeScroll = null;
+
+  document.querySelectorAll(".mtab").forEach(function (b) {
+    b.addEventListener("click", function () { setPanel(b.dataset.panel); });
+  });
+  document.body.dataset.panel = "code";
 
   /* =========================================================
    * 启动
